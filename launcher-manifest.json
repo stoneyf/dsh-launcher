@@ -1,5 +1,5 @@
 {
-    "version":  "4.5.24",
-    "notes":  "4.5.19~4.5.24 累积：修 CPU 专家卸载后上下文算小、分片模型体积只算首片；按实测重新标定 KV 量化系数；新增 LLM_CTX_CAP 上下文硬顶与 vram-estimate.json 显存预估；显存上限 92%；修模型下载中探测被永久缓存为失败",
-    "url":  "https://github.com/stoneyf/dsh-launcher/releases/download/v4.5.24/launcher-v4.5.24.zip"
+    "version":  "5.0.0",
+    "notes":  "",
+    "url":  "https://github.com/stoneyf/dsh-launcher/releases/download/v5.0.0/launcher-v5.0.0.zip"
 }
