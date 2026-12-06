@@ -14,7 +14,15 @@
  * 指标口径（2026-12-05 实测教训）：
  *  - 内存用 Win32_PerfFormattedData_PerfOS_Memory（英文计数器路径在中文系统取不到值）；
  *  - load-mode 决定内存账本（mmap 把模型页算进工作集、none 落 standby），报告里标明；
- *  - 页面文件增量 > 4GB 标「硬盘压力大」；显存超 92% 不拦截、只标「不推荐」。
+ *  - 页面文件增量 > 4GB 标「硬盘压力大」；显存超 95% 不拦截、只标「不推荐」
+ *    （5.1.7：原 92% 比 Auto 卸专家层的目标线 95% 更严，导致生产在用的 93.9% 配置被判「不推荐」）。
+ *
+ * 5.1.7 修（2026-12-06 实测发现）：
+ *  - **load-mode 只写在标签里、从没传给 llama-server** → 「load-mode none」和「默认load」
+ *    实际是同一组参数（简单模式实测 170 / 173 t/s、显存 29267 / 29220 MiB，几乎一模一样），
+ *    既白跑一组，内存/页文件对比也失真。现在参数组装抽成 buildLlamaArgs() 并真传 `--load-mode`。
+ *  - 详细模式的「MTP + 卸专家」原来只固定配 2 层，覆盖不到生产实际用的层数；
+ *    现在把 autoMoeLayers() 算出的层数也纳入组合。
  */
 import { spawn, spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync, statSync } from 'node:fs'
@@ -22,7 +30,7 @@ import { join } from 'node:path'
 import { EventEmitter } from 'node:events'
 import {
   DIRS, readConfig, sleep, listGgufNames, probeModel, ctxForModel,
-  killProcessTree, tcpPortBusy, isRouterMode,
+  killProcessTree, tcpPortBusy, isRouterMode, mtpFor, autoMoeLayers,
 } from './core.mjs'
 import * as services from './services.mjs'
 import * as gpu from './gpu.mjs'
@@ -30,7 +38,7 @@ import * as gpu from './gpu.mjs'
 export const benchEvents = new EventEmitter()
 
 const BENCH_PORT = 8099          // 测试专用端口（不与 8080 生产端口冲突）
-const VRAM_SOFT_LIMIT = 0.92     // 显存软上限：超了不拦截，只标「不推荐」
+const VRAM_SOFT_LIMIT = 0.95     // 显存软上限：与 Auto 卸专家层的目标线一致，超了不拦截、只标「不推荐」
 const PAGEFILE_WARN_GB = 4       // 页面文件增量超过此值标「硬盘压力大」
 const BENCH_DIR = join(DIRS.logs, 'bench')
 
@@ -70,6 +78,33 @@ async function vramMiB() {
 //                 start(modelPath, params) -> {pid, ctx}, stop(pid) }
 const engines = []
 
+/** llama-server 启动参数（纯函数，便于自测）。
+ *  5.1.7：`--load-mode` 真正下发——'none' = 不进 mmap（内存账本落 standby），'' = llama.cpp 默认 auto(mmap)。 */
+export function buildLlamaArgs(modelPath, params) {
+  const args = [
+    '-m', modelPath,
+    '--alias', 'bench',
+    '--host', '127.0.0.1', '--port', String(BENCH_PORT),
+    '--n-gpu-layers', String(readConfig().LLM_NGPU),
+    '--parallel', '1',
+    '--jinja',
+    '--ctx-size', String(params.ctx),
+  ]
+  const lm = String(params.loadMode ?? '').trim().toLowerCase()
+  if (lm === 'none') args.push('--load-mode', 'none')
+  if (params.kvQuant) args.push('-ctk', params.kvQuant, '-ctv', params.kvQuant, '-fa', 'on')
+  const moe = String(params.cpuMoe ?? '').trim()
+  if (moe === 'all') args.push('-cmoe')
+  else if (/^\d+$/.test(moe) && Number(moe) > 0) args.push('-ncmoe', moe)
+  // 5.1.4：MTP 投机解码（用户要求「模型测试要考虑 MTP」）——按组合的 mtp 标记决定挂不挂。
+  if (params.mtp === true) {
+    const draft = mtpFor(modelPath)
+    if (draft) args.push('--spec-type', 'draft-mtp', '--spec-draft-model', draft)
+  }
+  for (const a of String(params.extraArgs ?? '').split(/\s+/).filter(Boolean)) args.push(a)
+  return args
+}
+
 engines.push({
   id: 'llamacpp',
   label: 'llama.cpp',
@@ -82,20 +117,7 @@ engines.push({
   },
   async start(modelPath, params) {
     const exe = join(DIRS.llm, 'llama-server.exe')
-    const args = [
-      '-m', modelPath,
-      '--alias', 'bench',
-      '--host', '127.0.0.1', '--port', String(BENCH_PORT),
-      '--n-gpu-layers', String(readConfig().LLM_NGPU),
-      '--parallel', '1',
-      '--jinja',
-      '--ctx-size', String(params.ctx),
-    ]
-    if (params.kvQuant) args.push('-ctk', params.kvQuant, '-ctv', params.kvQuant, '-fa', 'on')
-    const moe = String(params.cpuMoe ?? '').trim()
-    if (moe === 'all') args.push('-cmoe')
-    else if (/^\d+$/.test(moe) && Number(moe) > 0) args.push('-ncmoe', moe)
-    for (const a of String(params.extraArgs ?? '').split(/\s+/).filter(Boolean)) args.push(a)
+    const args = buildLlamaArgs(modelPath, params)
     const t0 = Date.now()
     const proc = spawn(exe, args, { cwd: DIRS.llm, stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true })
     const pid = proc.pid
@@ -120,7 +142,7 @@ export function engineList() {
 }
 function engineById(id) { return engines.find(e => e.id === id) ?? null }
 
-// 模型 × 引擎支持表（给 GUI 下拉分组用）
+// 模型 × 引擎支持表（给 GUI 下拉分组用）；5.1.4 起带 mtp 标记（有匹配草稿头才能开加速）
 export function supportMatrix() {
   const names = listGgufNames()
   return names.map(name => {
@@ -128,7 +150,7 @@ export function supportMatrix() {
     for (const e of engines) {
       per[e.id] = e.installed() ? e.supports(name) : { ok: false, reason: '引擎未安装' }
     }
-    return { name, per }
+    return { name, per, mtp: mtpFor(join(DIRS.models, name)) !== null }
   })
 }
 
@@ -156,34 +178,52 @@ export function requestStop() {
 
 function emit(type, data) { benchEvents.emit('event', { type, ...data, ts: Date.now() }) }
 
-/** 组合生成：简单/详细/专家三种模式。 */
+/** 组合生成：简单/详细/专家三种模式。
+ *  5.1.4：加入 MTP（投机解码）维度——模型有匹配草稿头时，额外测一组「挂草稿头」
+ *  与不挂的对比，让用户直接看到加速效果；没草稿头就自动跳过。 */
 function buildCombos(mode, expert, modelName) {
   const isMoE = /A\d+B|moe/i.test(modelName) || /35B-A3B|30B-A3B/i.test(modelName)
   const ctx = Number(expert?.ctx) > 0 ? Number(expert.ctx) : ctxForModel(join(DIRS.models, modelName))
   const base = { ctx }
+  const hasMtp = mtpFor(join(DIRS.models, modelName)) !== null
   if (mode === 'expert') {
     const loadModes = expert.loadModes ?? ['none']
     const kvs = expert.kvQuants ?? ['q8_0']
     const moes = expert.cpuMoes ?? ['']
+    // 5.1.4：MTP 也做成勾选项（on/off），组数 = 上面三维 × MTP 维
+    const mtps = Array.isArray(expert.mtps) ? expert.mtps.filter(v => typeof v === 'boolean') : [false]
     const extra = expert.extraArgs ?? ''
     const out = []
-    for (const lm of loadModes) for (const kv of kvs) for (const cm of moes) {
-      out.push({ ...base, loadMode: lm, kvQuant: kv === 'f16' ? '' : kv, cpuMoe: cm, extraArgs: extra })
+    for (const lm of loadModes) for (const kv of kvs) for (const cm of moes) for (const mt of (hasMtp && mtps.length ? mtps : [false])) {
+      out.push({ ...base, loadMode: lm, kvQuant: kv === 'f16' ? '' : kv, cpuMoe: cm, extraArgs: extra, mtp: mt === true })
     }
     return out
   }
-  // 简单：load-mode × KV（2×2 去掉重复 = 3 组）+ ctx 实测 1 组
+  // 简单：load-mode × KV（2×2 去掉重复 = 3 组）
   const combos = [
-    { ...base, loadMode: 'none', kvQuant: 'q8_0', cpuMoe: '', extraArgs: '' },
-    { ...base, loadMode: 'none', kvQuant: '', cpuMoe: '', extraArgs: '' },          // f16
-    { ...base, loadMode: '', kvQuant: 'q8_0', cpuMoe: '', extraArgs: '' },           // 默认 load
+    { ...base, loadMode: 'none', kvQuant: 'q8_0', cpuMoe: '', extraArgs: '', mtp: false },
+    { ...base, loadMode: 'none', kvQuant: '', cpuMoe: '', extraArgs: '', mtp: false },          // f16
+    { ...base, loadMode: '', kvQuant: 'q8_0', cpuMoe: '', extraArgs: '', mtp: false },           // 默认 load
   ]
+  // 5.1.4：有草稿头就加一组「开 MTP」对比（其余参数取最常见的 none + q8_0）
+  if (hasMtp) combos.push({ ...base, loadMode: 'none', kvQuant: 'q8_0', cpuMoe: '', extraArgs: '', mtp: true })
   if (mode === 'full' && isMoE) {
-    combos.push(
-      { ...base, loadMode: 'none', kvQuant: 'q8_0', cpuMoe: '2', extraArgs: '' },
-      { ...base, loadMode: 'none', kvQuant: 'q8_0', cpuMoe: '4', extraArgs: '' },
-      { ...base, loadMode: 'none', kvQuant: 'q8_0', cpuMoe: '6', extraArgs: '' },
-    )
+    // 卸专家层：固定 2/4/6，再加当前「自动」档会算出来的层数（生产实际就在用它，
+    // 不测它就没法验证生产配置）。5.1.7 起包含。
+    const layerVals = [2, 4, 6]
+    let autoLayers = 0
+    try { autoLayers = autoMoeLayers(join(DIRS.models, modelName)) } catch { /* 探针失败就不加 */ }
+    if (autoLayers > 0 && !layerVals.includes(autoLayers)) layerVals.push(autoLayers)
+    layerVals.sort((a, b) => a - b)
+    for (const n of layerVals) combos.push({ ...base, loadMode: 'none', kvQuant: 'q8_0', cpuMoe: String(n), extraArgs: '', mtp: false })
+    // 详细模式再补「MTP + 卸层」：显存吃紧时也要能享受加速（5.1.7：跟上面同一批层数，含自动档）
+    if (hasMtp) {
+      for (const n of (autoLayers > 0 ? [autoLayers] : [2])) {
+        if (!combos.some(c => c.cpuMoe === String(n) && c.mtp === true)) {
+          combos.push({ ...base, loadMode: 'none', kvQuant: 'q8_0', cpuMoe: String(n), extraArgs: '', mtp: true })
+        }
+      }
+    }
   }
   return combos
 }
@@ -191,7 +231,8 @@ function buildCombos(mode, expert, modelName) {
 function comboLabel(c) {
   const parts = [`ctx ${Math.round(c.ctx / 1024)}K`, c.kvQuant || 'f16']
   parts.push(c.cpuMoe ? `ncmoe ${c.cpuMoe}` : '不卸专家')
-  parts.push(c.loadMode === 'none' ? 'load-mode none' : '默认load')
+  parts.push(c.loadMode === 'none' ? 'load-mode none' : 'load-mode auto(mmap)')
+  if (c.mtp === true) parts.push('MTP 开')
   if (c.extraArgs) parts.push(c.extraArgs)
   return parts.join(' · ')
 }
@@ -379,13 +420,17 @@ export async function startBench(opts) {
   return benchState()
 }
 
-/** 把实测推荐写进 models\vram-estimate.json 的 bench 字段（不覆盖公式字段）。 */
+/** 把实测推荐写进 models\vram-estimate.json 的 bench 字段（不覆盖公式字段）。
+ *  5.1.7：直接用 recommend() 的结果（原来另算一遍，两处口径容易漂）。 */
 function writeBenchToEstimate(modelName, rec, results) {
   const file = join(DIRS.models, 'vram-estimate.json')
   let data = {}
   try { data = JSON.parse(readFileSync(file, 'utf8')) } catch { /* 没有就新建 */ }
   const id = modelName.replace(/\.gguf$/i, '')
-  const best = results.filter(r => !r.flags.includes('vram-over')).sort((a, b) => (b.decodeTpsAvg ?? 0) - (a.decodeTpsAvg ?? 0))[0] ?? results[0]
+  const target = rec?.params
+    ? results.find(r => r.params === rec.params) ?? null
+    : null
+  const best = target ?? results[0]
   if (!best) return
   data[id] = {
     ...(data[id] ?? {}),
@@ -393,8 +438,10 @@ function writeBenchToEstimate(modelName, rec, results) {
       testedAt: new Date().toISOString(),
       ctx: best.params.ctx,
       kvQuant: best.params.kvQuant || 'f16',
+      loadMode: String(best.params.loadMode ?? ''),
       cpuMoe: best.params.cpuMoe || '',
       extraArgs: best.params.extraArgs || '',
+      mtp: best.params.mtp === true,
       decodeTps: best.decodeTpsAvg,
       vramPeakMiB: best.vramPeakMiB,
       source: 'bench',

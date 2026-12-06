@@ -138,6 +138,7 @@ async function refreshStatus() {
     renderHome()
     renderMaintain()
     renderResBars()
+    renderResMonBanner()
     if (!status.services.llm.running && !status.services.dsh.running) {
       $('#mini-status').textContent = '服务未运行'
     } else {
@@ -153,6 +154,28 @@ async function refreshStatus() {
 }
 
 // ---------- 主页 ----------
+/** 5.1.4：显存/内存告警横幅（用户要求「不能任由显存内存爆满，至少要警告」）。
+ *  数据来自 /api/status 的 resmon（后端每 10s 采样），这里只做展示。 */
+function renderResMonBanner() {
+  const el = $('#resmon-banner')
+  if (!el) return
+  const r = status?.resmon
+  if (!r || r.level === 'ok' || !r.message) {
+    el.classList.add('hidden')
+    el.innerHTML = ''
+    return
+  }
+  const v = r.vram ?? {}
+  const ram = r.ram ?? {}
+  const detail = []
+  if (v.available && v.usedMiB != null) detail.push(`显存 ${(v.usedMiB / 1024).toFixed(1)}/${(v.totalMiB / 1024).toFixed(1)}GB`)
+  if (ram.availableMiB != null) detail.push(`可用内存 ${(ram.availableMiB / 1024).toFixed(1)}GB`)
+  el.className = `resmon-banner ${r.level}`
+  el.innerHTML = `<b>${r.level === 'critical' ? '⚠ 资源已满' : '⚠ 资源紧张'}</b>
+    <span>${esc(r.message)}</span>
+    <span class="resmon-tip">${esc(detail.join(' · '))}${r.level === 'critical' ? ' · 建议：停掉本地模型或关掉吃显存/内存的程序' : ''}</span>`
+}
+
 function renderHome() {
   if (!status) return
   const { llm, dsh } = status.services
@@ -384,7 +407,10 @@ function renderModelSelect() {
         const id = m.name.replace(/\.gguf$/i, '')
         const t = benchTestedCache.find(x => (x.model ?? '').replace(/\.gguf$/i, '') === id)
         const tag = t?.bestDecodeTps ? `已测 ${t.bestDecodeTps} t/s` : '未测试'
-        return `<option value="${esc(m.name)}">${esc(ggufBase(m.name))} · ${tag}</option>`
+        // 5.1.4：有匹配草稿头就标出来，方便知道哪些模型能开 MTP
+        const sup = benchSupport.find(x => x.name === m.name)
+        const mtpTag = sup?.mtp ? ' · MTP 可用' : ''
+        return `<option value="${esc(m.name)}">${esc(ggufBase(m.name))} · ${tag}${mtpTag}</option>`
       }).join('')
     : '<option value="">（models 目录为空，请先导入 GGUF）</option>'
   // 保持上次选择；否则默认第一个
@@ -415,33 +441,56 @@ function renderModelParams() {
   box.classList.remove('hidden')
   const base = ggufBase(m.name)
   $('#mp-title').textContent = `${base} 参数`
-  // ctx 下拉：优先用该模型的历史实测档位（最近一次测试的所有组合），没有就放公式值
+  // ctx 下拉（5.1.6）：常用档位按 K 显示 + 实测档位 + 自定义手填
   const id = m.name.replace(/\.gguf$/i, '')
   // 【5.1.1 修】历史 JSON 的 model 带 .gguf 后缀，统一去后缀比对
   const hist = benchHistoryCache.find(h => (h.model ?? '').replace(/\.gguf$/i, '') === id)
+  // 常用档位（token 数 → 显示成 K）
+  const COMMON_CTX = [32768, 65536, 131072, 196608, 262144, 327680, 393216, 524288]
   const ctxOptions = []
   const seen = new Set()
+  const kLabel = (v) => `${Math.round(v / 1024)}K`
+  for (const v of COMMON_CTX) {
+    seen.add(v)
+    ctxOptions.push({ ctx: v, decodeTps: null, vramPct: null, best: false, common: true })
+  }
+  // 实测档位（最近一次测试的所有组合）——和常用档位重复的就把实测数据合并进去
   if (hist) {
     for (const c of hist.combos) {
       const v = Number(c.params?.ctx) || 0
-      if (v > 0 && !seen.has(v)) {
+      if (v <= 0) continue
+      const tps = c.decodeTpsAvg
+      const best = c.label === hist.recommend?.label
+      const exist = ctxOptions.find(o => o.ctx === v)
+      if (exist) {
+        exist.decodeTps = tps
+        exist.vramPct = c.vramPct
+        exist.best = exist.best || best
+      } else if (!seen.has(v)) {
         seen.add(v)
-        ctxOptions.push({ ctx: v, decodeTps: c.decodeTpsAvg, vramPct: c.vramPct, best: c.label === hist.recommend?.label })
+        ctxOptions.push({ ctx: v, decodeTps: tps, vramPct: c.vramPct, best })
       }
     }
   }
-  if (!ctxOptions.length && m.ctx) ctxOptions.push({ ctx: m.ctx, decodeTps: null, vramPct: null, best: false })
   ctxOptions.sort((a, b) => b.ctx - a.ctx)
   const ctxSel = $('#mp-ctx')
-  ctxSel.innerHTML = ctxOptions.map(o => {
-    const tag = o.decodeTps ? ` · 实测 ${o.decodeTps} t/s${o.vramPct ? ` · 显存 ${(o.vramPct * 100).toFixed(0)}%` : ''}` : '（公式估算，未实测）'
-    return `<option value="${o.ctx}">${o.ctx.toLocaleString()}${tag}${o.best ? '（推荐）' : ''}</option>`
-  }).join('') || '<option value="">—</option>'
+  ctxSel.innerHTML = [
+    '<option value="">自动（按显存公式，不设上限）</option>',
+    ...ctxOptions.map(o => {
+      const tag = o.decodeTps ? ` · 实测 ${o.decodeTps} t/s${o.vramPct ? ` · 显存 ${(o.vramPct * 100).toFixed(0)}%` : ''}` : ''
+      return `<option value="${o.ctx}">${kLabel(o.ctx)}${tag}${o.best ? '（推荐）' : ''}</option>`
+    }),
+    '<option value="custom">自定义…</option>',
+  ].join('')
   // 当前配置值回填（LLM_CTX_CAP 就是上下文硬顶）
   const cfg = status?.config ?? {}
   const curCtx = String(cfg.LLM_CTX_CAP ?? '').trim()
-  if (curCtx && [...ctxSel.options].some(o => o.value === curCtx)) ctxSel.value = curCtx
-  else if (ctxOptions.length) ctxSel.value = String(ctxOptions[0].ctx)
+  const ctxCustom = $('#mp-ctx-custom')
+  const inList = curCtx && [...ctxSel.options].some(o => o.value === curCtx)
+  if (!curCtx) ctxSel.value = ''
+  else if (inList) ctxSel.value = curCtx
+  else { ctxSel.value = 'custom'; if (ctxCustom) ctxCustom.value = curCtx }
+  if (ctxCustom) ctxCustom.style.display = ctxSel.value === 'custom' ? '' : 'none'
   // 「实测」小胶囊：当前选中档位是实测的就显示
   const pill = $('#mp-ctx-pill')
   const selOpt = ctxOptions.find(o => String(o.ctx) === ctxSel.value)
@@ -452,10 +501,13 @@ function renderModelParams() {
     } else pill.style.display = 'none'
   }
   $('#mp-ctx-hint').textContent = hist
-    ? '来自「参数测试」的实测记录；推荐项已标出'
-    : '该模型还没有实测记录，下面是公式估算值——跑一次「参数测试」后这里会变成实测档位'
+    ? '常用档位 + 该模型实测档位；选「自定义…」可手填任意 token 数'
+    : '常用档位（K 为单位）；选「自定义…」可手填任意 token 数'
   $('#mp-kv').value = String(cfg.LLM_KV_QUANT ?? '')
   $('#mp-moe').value = String(cfg.LLM_CPU_MOE ?? '')
+  // 5.1.4：MTP 开关（配置缺省视为开）
+  const mtpSel = $('#mp-mtp')
+  if (mtpSel) mtpSel.value = String(cfg.LLM_MTP ?? '1').trim() === '0' ? '0' : '1'
   // 额外参数：常用下拉 + 自定义
   const extra = String(cfg.LLM_EXTRA_ARGS ?? '').trim()
   const presetSel = $('#mp-extra-preset')
@@ -477,11 +529,16 @@ function readExtraArgs() {
 }
 
 async function applyModelParams() {
-  const ctx = Number($('#mp-ctx').value) || 0
+  // 5.1.6：下拉选「自定义…」才用输入框；选「自动」= 清空上限；其余用档位值
+  const selVal = $('#mp-ctx')?.value ?? ''
+  let ctx = 0
+  if (selVal === 'custom') ctx = Number($('#mp-ctx-custom')?.value) || 0
+  else if (selVal) ctx = Number(selVal) || 0
   const body = {
     LLM_CTX_CAP: ctx > 0 ? String(ctx) : '',
     LLM_KV_QUANT: $('#mp-kv').value,
     LLM_CPU_MOE: $('#mp-moe').value,
+    LLM_MTP: $('#mp-mtp')?.value ?? '1',
     LLM_EXTRA_ARGS: readExtraArgs(),
   }
   const msg = $('#mp-msg')
@@ -555,8 +612,10 @@ function benchExpertPayload() {
   const loadModes = [pick('#be-lm-none', 'none'), pick('#be-lm-default', '')].filter(v => v !== null)
   const kvQuants = [pick('#be-kv-q8', 'q8_0'), pick('#be-kv-q5', 'q5_0'), pick('#be-kv-f16', 'f16')].filter(v => v !== null)
   const cpuMoes = [pick('#be-cm-0', ''), pick('#be-cm-2', '2'), pick('#be-cm-4', '4'), pick('#be-cm-6', '6')].filter(v => v !== null)
+  // 5.1.4：MTP 也是组合维度（开/关）
+  const mtps = [pick('#be-mtp-off', false), pick('#be-mtp-on', true)].filter(v => v !== null)
   return {
-    loadModes, kvQuants, cpuMoes,
+    loadModes, kvQuants, cpuMoes, mtps,
     ctx: Number($('#be-ctx')?.value) || 0,
     extraArgs: $('#be-extra')?.value.trim() ?? '',
   }
@@ -566,7 +625,8 @@ function updateExpertSummary() {
   const el = $('#be-summary')
   if (!el) return
   const p = benchExpertPayload()
-  const n = Math.max(1, p.loadModes.length) * Math.max(1, p.kvQuants.length) * Math.max(1, p.cpuMoes.length)
+  const mtpDims = p.mtps.length || 1
+  const n = Math.max(1, p.loadModes.length) * Math.max(1, p.kvQuants.length) * Math.max(1, p.cpuMoes.length) * mtpDims
   const mins = Math.ceil(n * 2)
   el.textContent = `将测试 ${n} 个组合，预计约 ${mins} 分钟`
 }
@@ -649,24 +709,9 @@ async function loadBenchResults(modelName) {
 function renderBenchResults() {
   const box = $('#bench-results')
   if (!box) return
-  // 5.1.2：结果区有自己的模型下拉（默认跟随顶部选中，也可在这里切换看其他已测模型）
-  const sel = $('#bench-tested-sel')
-  if (sel) {
-    if (!benchTestedCache.length) {
-      sel.innerHTML = '<option value="">（暂无测试记录）</option>'
-    } else {
-      const cur = paramsModel?.replace(/\.gguf$/i, '') ?? ''
-      sel.innerHTML = benchTestedCache.map(t => {
-        const id = (t.model ?? '').replace(/\.gguf$/i, '')
-        return `<option value="${esc(id)}"${id === cur ? ' selected' : ''}>${esc(ggufBase(t.model))} · ${t.runs} 次测试${t.bestDecodeTps ? ` · 最快 ${t.bestDecodeTps} t/s` : ''}</option>`
-      }).join('')
-      if (![...sel.options].some(o => o.value === cur) && sel.options.length) sel.selectedIndex = 0
-    }
-  }
-  // 【5.1.1 修】结果 JSON 里 model 带 .gguf 后缀，paramsModel 也带——
-  // 之前一边去了后缀一边没去，永远匹配不上，测完显示「还没有测试记录」。统一按去后缀比对。
-  const picked = sel?.value || ''
-  const model = picked || (paramsModel?.replace(/\.gguf$/i, '') ?? '')
+  // 5.1.4：结果区不再有自己的模型下拉（用户要求去掉），一律跟随顶部选中的模型。
+  // 【5.1.1 修】结果 JSON 里 model 带 .gguf 后缀，paramsModel 也带——统一按去后缀比对。
+  const model = paramsModel?.replace(/\.gguf$/i, '') ?? ''
   const hist = benchHistoryCache.filter(h => (h.model ?? '').replace(/\.gguf$/i, '') === model)
   if (!hist.length) {
     box.innerHTML = `<div class="notice">${model ? '该模型还没有测试记录。' : '还没有测试记录。'}选模型点「开始测试」。</div>`
@@ -706,6 +751,7 @@ function renderBenchResults() {
         LLM_CTX_CAP: String(rec.params.ctx ?? ''),
         LLM_KV_QUANT: rec.params.kvQuant ?? '',
         LLM_CPU_MOE: rec.params.cpuMoe ?? '',
+        LLM_MTP: rec.params.mtp === true ? '1' : '0',
         LLM_EXTRA_ARGS: rec.params.extraArgs ?? '',
       })
       await refreshStatus()
@@ -1298,12 +1344,21 @@ function bindEvents() {
   $('#bench-model')?.addEventListener('change', syncModelSelection)
   $('#bench-tested-sel')?.addEventListener('change', renderBenchResults)
   $('#bench-engine')?.addEventListener('change', () => { renderBenchControls() })
+  // 5.1.6：上下文档位选「自定义…」时才显示手填框
+  $('#mp-ctx')?.addEventListener('change', () => {
+    const custom = $('#mp-ctx').value === 'custom'
+    const input = $('#mp-ctx-custom')
+    if (input) {
+      input.style.display = custom ? '' : 'none'
+      if (custom) input.focus()
+    }
+  })
   $('#mp-extra-preset')?.addEventListener('change', () => {
     const custom = $('#mp-extra-preset').value === 'custom'
     $('#mp-extra').style.display = custom ? '' : 'none'
     if (custom) $('#mp-extra').focus()
   })
-  ;['#be-lm-none', '#be-lm-default', '#be-kv-q8', '#be-kv-q5', '#be-kv-f16', '#be-cm-0', '#be-cm-2', '#be-cm-4', '#be-cm-6', '#be-ctx'].forEach(id => {
+  ;['#be-lm-none', '#be-lm-default', '#be-kv-q8', '#be-kv-q5', '#be-kv-f16', '#be-cm-0', '#be-cm-2', '#be-cm-4', '#be-cm-6', '#be-mtp-off', '#be-mtp-on', '#be-ctx'].forEach(id => {
     $(id)?.addEventListener('change', updateExpertSummary)
   })
   $('#btn-bench-start')?.addEventListener('click', startBenchTest)

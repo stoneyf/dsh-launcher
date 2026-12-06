@@ -27,3 +27,6 @@ test/copy-test.last.log
 
 # 归档参考（非发布产物）
 legacy-v3/
+
+# 本地备份（非发布产物）
+backup-*/

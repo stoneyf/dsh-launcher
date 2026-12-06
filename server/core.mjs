@@ -12,7 +12,7 @@ import { spawnSync } from 'node:child_process'
 import { createRequire } from 'node:module'
 import net from 'node:net'
 
-export const LAUNCHER_VERSION = '5.1.2'
+export const LAUNCHER_VERSION = '5.1.7'
 
 const serverDir = dirname(fileURLToPath(import.meta.url))
 /** 根目录：默认取 server 上一级；DSH_LAUNCHER_ROOT 可覆盖（与传给 dsh 进程的同名变量一致，便于测试与外部发现）。 */
@@ -66,6 +66,8 @@ export const CONFIG_DEFAULTS = {
   LLM_KV_QUANT: '',
   // 4.4：MoE 专家层放内存（--cpu-moe / -n-cpu-moe）。'' = 不启用 | all | 数字 N（前 N 层）。
   // 给将来的 MoE 模型（如 Qwen3.8-35B-A3B）预留：权重放内存可给显存腾地方。
+  // 5.1.5：新增 'auto' —— 显存超 95% 时自动卸专家层，层数按实测/公式算（见 autoMoeLayers）；
+  // 运行中实测仍超则资源监控把层数 +1 并重启模型（见 resmon 的 enforce 回调）。
   LLM_CPU_MOE: '',
   // 4.4：多模型 router 模式。'' = 自动（models 目录里有 gguf 就开，4.4.3 起默认）、
   // '1' = 强制开（--models-dir 指向 models 目录，按需加载、热切换，不用重启服务）、
@@ -76,6 +78,12 @@ export const CONFIG_DEFAULTS = {
   // 4.5.22：上下文硬顶（token）。留空/0 = 不设上限（按显存的公式放开算）。
   // 2026-12-05 用户要求「将上下文降低到 256k」→ launcher.env 里设 262144。
   LLM_CTX_CAP: '',
+  // 5.1.4：MTP 投机解码总开关。'0' = 关（即使 mtp\ 里有匹配的草稿头也不挂）、其它 = 开。
+  // 用户要求「要有 MTP 开关」：模型页可切，bench 也会按开/关各测一组对比。
+  LLM_MTP: '1',
+  // 5.1.4：资源监控自动卸载。'1' = 显存连续吃紧时自动卸载 router 里已加载的模型；
+  // ''/'0' = 只警告不动作（默认，避免误踢掉用户正在用的模型）。
+  LLM_AUTO_UNLOAD: '',
   // 追加给 llama-server 的额外命令行参数（空格分隔）。默认留空 = 保持"思考"开启。
   // 历史：2026-09-24 这里曾是 '--reasoning off'，为修「DSH 端 llm-deepseek 按
   // thinking: disabled 构造请求、与回传的 reasoning_content 对不上（报
@@ -258,6 +266,141 @@ function mmprojMiB(modelArg) {
   if (!p) return 0
   try { return Math.round(statSync(p).size / 1048576) } catch { return 0 }
 }
+
+/** 某个模型配套的 MTP 投机解码草稿头（draft）路径；没有就返回 null。
+ *
+ *  与 mmproj 同一约定：草稿头放 <ROOT>\mtp\ 下，文件名形如
+ *  `mtp-<模型文件名去 .gguf>.gguf`。因为草稿头必须与模型**同一量化档**
+ *  （不同量化的权重对不上），这里用**精确匹配**而不是 mmproj 的前缀匹配。
+ *  例：模型 `Qwen4-35B-A3B-Uncensored-Q4_K_M.gguf` 配
+ *  `mtp\mtp-Qwen4-35B-A3B-Uncensored-Q4_K_M.gguf`。
+ *  @param {string} [modelArg] gguf 路径；缺省 = 当前 LLM_MODEL
+ *  @returns {string|null} */
+export function mtpFor(modelArg) {
+  const model = modelArg || modelPath()
+  const base = String(model).split(/[\\/]/).pop().replace(/\.gguf$/i, '').toLowerCase()
+  const dir = join(ROOT, 'mtp')
+  if (!existsSync(dir)) return null
+  const want = `mtp-${base}.gguf`
+  try {
+    for (const f of readdirSync(dir)) {
+      if (!/\.gguf$/i.test(f)) continue
+      if (f.toLowerCase() !== want) continue
+      return join(dir, f)
+    }
+  } catch { return null }
+  return null
+}
+/** MTP 投机解码是否启用（5.1.4 用户要求加开关）。
+ *  LLM_MTP = '0' 时彻底不挂草稿头（连 preset 都不写），其余情况按 mtpFor 的结果走。
+ *  @returns {boolean} */
+export function mtpEnabled() {
+  return String(readConfig().LLM_MTP ?? '').trim() !== '0'
+}
+
+// ---------- 5.1.5：MoE「自动卸专家层」 ----------
+/** 自动模式的目标显存占用（用户要求「保证显存低于 95%」）。 */
+const AUTO_MOE_TARGET_RATIO = 0.95
+/** 预测显存的安全余量：实测峰值是采样出来的，会漏掉一部分（本次 Qwen4 实测 31.7GB > bench 峰值 29.1GB）。 */
+const AUTO_MOE_SAFETY_MIB = 3072
+/** 运行中「越卸越多」的人工覆盖（每个模型单独记）：data\llm-auto-moe.json { '<模型id>': 层数 }。 */
+const AUTO_MOE_OVERRIDE_FILE = () => join(DIRS.data, 'llm-auto-moe.json')
+
+function readAutoMoeOverride() {
+  try { return JSON.parse(readFileSync(AUTO_MOE_OVERRIDE_FILE(), 'utf8')) ?? {} } catch { return {} }
+}
+export function autoMoeOverrideFor(modelArg) {
+  const base = String(modelArg || modelPath()).split(/[\\/]/).pop().replace(/\.gguf$/i, '')
+  const n = Number(readAutoMoeOverride()[base]) || 0
+  return n > 0 ? n : 0
+}
+/** 资源监控发现实测仍超 95% 时调用：把该模型的自动层数 +1 并落盘（下次加载生效）。 */
+export function bumpAutoMoeOverride(modelArg, step = 1) {
+  const base = String(modelArg || modelPath()).split(/[\\/]/).pop().replace(/\.gguf$/i, '')
+  const map = readAutoMoeOverride()
+  const probe = probeModel(modelArg || modelPath())
+  const layers = Number(probe?.block_count) || 0
+  // 【5.1.5 修】必须在「当前实际生效值」上加，不能只在覆盖值上加：auto 算出来是 4、
+  // 覆盖值原来是 1 时，+1 写成 2 会被 max(auto, override) = 4 吃掉，升级等于没发生
+  // （实测：显存 95.4% → 升级后仍是 4 层，再超线再升级，来回重启不收敛）。
+  const autoBase = autoMoeLayers(modelArg)
+  const current = Math.max(autoBase, Number(map[base]) || 0)
+  const next = Math.max(1, current + step)
+  map[base] = layers > 0 ? Math.min(next, layers) : next
+  try {
+    mkdirSync(DIRS.data, { recursive: true })
+    writeFileSync(AUTO_MOE_OVERRIDE_FILE(), JSON.stringify(map, null, 2) + '\n', { encoding: 'utf8' })
+  } catch { /* 写不进去下次重算也一样 */ }
+  return map[base]
+}
+export function clearAutoMoeOverride(modelArg) {
+  const base = String(modelArg || modelPath()).split(/[\\/]/).pop().replace(/\.gguf$/i, '')
+  const map = readAutoMoeOverride()
+  delete map[base]
+  try { writeFileSync(AUTO_MOE_OVERRIDE_FILE(), JSON.stringify(map, null, 2) + '\n', { encoding: 'utf8' }) } catch { /* 忽略 */ }
+  return map
+}
+
+/** 每层专家权重占多少 MiB（用于「实测超线后该再加几层」的换算）。 */
+export function moePerLayerMiB(modelArg) {
+  const probe = probeModel(modelArg || modelPath())
+  const moe = Number(probe?.moe_bytes) || 0
+  const layers = Number(probe?.block_count) || 0
+  return moe > 0 && layers > 0 ? moe / layers / 1048576 : 0
+}
+
+/** auto 模式下这个模型应该卸几层专家（0 = 不用卸）。
+ *  预测显存 = max(实测峰值, 公式值) + 安全余量；超过总显存 95% 就按每层专家体积折算层数。
+ *  没有 moe_bytes（稠密模型）直接返回 0。 */
+export function autoMoeLayers(modelArg) {
+  const p = modelArg || modelPath()
+  const probe = probeModel(p)
+  const moe = Number(probe?.moe_bytes) || 0
+  const layers = Number(probe?.block_count) || 0
+  if (!(moe > 0) || !(layers > 0)) return 0
+  const total = getTotalVramMiB()
+  if (!total) return 0
+  const perLayer = moe / layers / 1048576
+  if (!(perLayer > 0)) return 0
+  const id = String(p).split(/[\\/]/).pop().replace(/\.gguf$/i, '')
+  let benchPeak = 0
+  try {
+    const m = JSON.parse(readFileSync(join(DIRS.models, 'vram-estimate.json'), 'utf8'))
+    benchPeak = Number(m?.[id]?.bench?.vramPeakMiB) || 0
+  } catch { /* 没有实测 */ }
+  // 公式值：perModelVram 里 auto 视作不卸（cpuOffloadMiB 对 auto 返回 0），所以这里拿到的就是最坏情况
+  let formulaTotal = 0
+  try { formulaTotal = Number(perModelVram()[id]?.totalMiB) || 0 } catch { /* 忽略 */ }
+  const predicted = Math.max(benchPeak, formulaTotal) + AUTO_MOE_SAFETY_MIB
+  const budget = total * AUTO_MOE_TARGET_RATIO
+  if (predicted <= budget) return 0
+  const need = Math.ceil((predicted - budget) / perLayer)
+  return Math.max(1, Math.min(layers, need))
+}
+
+/** 某模型「实际要传的专家卸层数」：'auto' 取自动计算与运行中覆盖值的较大者；
+ *  数字/ all 原样；空 = 0。给 services / preset 生成共用，避免两处口径不一致。 */
+export function effectiveCpuMoe(modelArg) {
+  const mode = String(readConfig().LLM_CPU_MOE ?? '').trim().toLowerCase()
+  if (mode === 'all') return { mode: 'all', layers: null }
+  if (mode === 'auto') {
+    const auto = autoMoeLayers(modelArg)
+    const override = autoMoeOverrideFor(modelArg)
+    const layers = Math.max(auto, override)
+    return layers > 0 ? { mode: 'layers', layers } : { mode: 'none', layers: 0 }
+  }
+  if (/^\d+$/.test(mode) && Number(mode) > 0) return { mode: 'layers', layers: Number(mode) }
+  return { mode: 'none', layers: 0 }
+}
+
+/** 某模型的 MTP 草稿头文件大小（MiB）；没有返回 0。
+ *  草稿头加载后会占约 1.2~1.4GB 显存（2026-12-06 实测 22627 vs 21187 MiB），
+ *  上下文公式必须把它算进模型占用，否则 ctx 算大会吃紧。 */
+function mtpMiB(modelArg) {
+  const p = mtpFor(modelArg)
+  if (!p) return 0
+  try { return Math.round(statSync(p).size / 1048576) } catch { return 0 }
+}
 export function llmBaseUrl() {
   const c = readConfig()
   return `http://${c.LLM_HOST}:${Number(c.LLM_PORT)}`
@@ -404,6 +547,8 @@ function cpuOffloadMiB(probe) {
   if (moe > 0 && layers > 0) {
     if (mode === 'all') bytes += moe
     else if (/^\d+$/.test(mode) && Number(mode) > 0) bytes += moe * Math.min(Number(mode), layers) / layers
+    // 5.1.5：'auto' 在这里**按不卸**算（返回 0）——auto 是「超了才卸」，上下文先按最坏情况估，
+    // 真正加载时会带上 autoMoeLayers 的层数，显存只会更低、不会超估算。
   }
   return Math.round(bytes / 1048576)
 }
@@ -438,7 +583,7 @@ export function resolveCtx() {
   const modelBytes = modelTotalMiB(probe, target)
   if (!probe?.kv_per_token || !totalVram || !modelBytes) return applyCtxCap(131072)  // 兜底：探测不到用 128K
   const overheadMiB = 2000   // CUDA 上下文 + embedding + 计算图缓冲（实测 2.7~3.2GB，旧值 1536 偏小）
-  const modelVramMiB = modelBytes - cpuOffloadMiB(probe) + mmprojMiB(target) + overheadMiB
+  const modelVramMiB = modelBytes - cpuOffloadMiB(probe) + mmprojMiB(target) + mtpMiB(target) + overheadMiB
   const kvBudgetMiB = kvBudgetFor(totalVram, modelVramMiB)
   if (kvBudgetMiB <= 0) return 8192
   const kvPerToken = probe.kv_per_token * kvQuantFactor()
@@ -460,7 +605,7 @@ export function ctxForModel(modelPath) {
   const modelBytes = modelTotalMiB(probe, modelPath)
   if (!probe?.kv_per_token || !totalVram || !modelBytes) return applyCtxCap(131072)  // 兜底（也受硬顶约束）
   const overheadMiB = 2000   // 实测：权重+mmproj+KV 之外仍占 2.7~3.2GB（旧值 1536 偏小）
-  const modelVramMiB = modelBytes - cpuOffloadMiB(probe) + mmprojMiB(modelPath) + overheadMiB
+  const modelVramMiB = modelBytes - cpuOffloadMiB(probe) + mmprojMiB(modelPath) + mtpMiB(modelPath) + overheadMiB
   const kvBudgetMiB = kvBudgetFor(totalVram, modelVramMiB)
   if (kvBudgetMiB <= 0) return 8192
   const kvPerToken = probe.kv_per_token * kvQuantFactor()
@@ -489,6 +634,12 @@ export function buildLlmPreset() {
       ctx: b?.ctx ? Number(b.ctx) : ctxForModel(p),
       // 这个模型配套的视觉投影器（没配就是 null）——只写进它自己的节，不污染别的模型。
       mmproj: mmprojFor(p),
+      // 5.1.3：MTP 投机解码草稿头（同样只写进它自己的节；草稿头必须与量化档精确匹配）。
+      // 5.1.4：受 LLM_MTP 总开关控制——关掉时连 preset 都不写。
+      mtp: mtpEnabled() ? mtpFor(p) : null,
+      // 5.1.5：MoE 专家层卸内存。**router 模式原来完全没处理 LLM_CPU_MOE**（只有单模型拼了
+      // -ncmoe），所以设了也不生效——这次一并修好：逐模型节写 n-cpu-moe / cpu-moe。
+      cpuMoe: effectiveCpuMoe(p),
     }
   })
   const lines = ['[*]', 'ctx-size = 0']
@@ -496,6 +647,14 @@ export function buildLlmPreset() {
     lines.push('', `[${m.name}]`, `ctx-size = ${m.ctx}`)
     // 路径统一用正斜杠：preset 的值是「原样交给 CLI」的，反斜杠有被当转义的风险。
     if (m.mmproj) lines.push(`mmproj = ${String(m.mmproj).replace(/\\/g, "/")}`)
+    if (m.mtp) {
+      // llama.cpp 的 preset 键就是 CLI 参数名：spec-type / spec-draft-model。
+      lines.push('spec-type = draft-mtp')
+      lines.push(`spec-draft-model = ${String(m.mtp).replace(/\\/g, "/")}`)
+    }
+    // 5.1.5：preset 键名就是 CLI 长参数名（--cpu-moe / --n-cpu-moe）。
+    if (m.cpuMoe?.mode === 'all') lines.push('cpu-moe = 1')
+    else if (m.cpuMoe?.mode === 'layers' && m.cpuMoe.layers > 0) lines.push(`n-cpu-moe = ${m.cpuMoe.layers}`)
   }
   const file = join(DIRS.models, 'preset.ini')
   writeFileSync(file, lines.join('\n') + '\n', { encoding: 'utf8' })
@@ -522,7 +681,7 @@ export function perModelVram() {
     const id = name.replace(/\.gguf$/i, '')
     const b = benchMap?.[id]?.bench ?? null
     const ctx = b?.ctx ? Number(b.ctx) : ctxForModel(p)
-    const modelMiB = Math.round(modelTotalMiB(probe, p) - cpuOffloadMiB(probe)) + mmprojMiB(p) + 2000
+    const modelMiB = Math.round(modelTotalMiB(probe, p) - cpuOffloadMiB(probe)) + mmprojMiB(p) + mtpMiB(p) + 2000
     const kvMiB = probe?.kv_per_token ? Math.round(ctx * probe.kv_per_token * kvQuantFactor() / 1048576) : 0
     // 4.5.22：顺带报出这个模型留在内存的权重（dsh-tasks/排查时能看到内存账单）
     const cpuMiB = cpuOffloadMiB(probe)
@@ -543,7 +702,7 @@ export function estimateVram() {
   const totalVramMiB = getTotalVramMiB()
   const overheadMiB = 2000
   const cpuMiB = cpuOffloadMiB(probe)
-  const modelMiB = Math.round(modelTotalMiB(probe, model) - cpuMiB) + mmprojMiB(model) + overheadMiB
+  const modelMiB = Math.round(modelTotalMiB(probe, model) - cpuMiB) + mmprojMiB(model) + mtpMiB(model) + overheadMiB
   const kvMiB = probe?.kv_per_token
     ? Math.round(ctx * probe.kv_per_token * kvQuantFactor() / 1048576)
     : null

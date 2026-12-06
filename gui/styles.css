@@ -457,6 +457,18 @@ select.theme-select, .version-select {
 .ver-notes { color: var(--accent); text-decoration: none; font-size: var(--fs-sm); white-space: nowrap; }
 .ver-notes:hover { text-decoration: underline; }
 
+/* ---------- 5.1.4 显存/内存告警横幅 ---------- */
+.resmon-banner {
+  display: flex; align-items: center; gap: var(--gap); flex-wrap: wrap;
+  padding: 9px 14px; margin: 8px 12px 0;
+  border-radius: var(--radius-lg); font-size: var(--fs); line-height: 1.45;
+}
+.resmon-banner.warn { background: var(--warn-soft, rgba(230, 170, 60, .14)); border: 1px solid var(--warn, #e0aa3c); color: var(--text); }
+.resmon-banner.critical { background: var(--red-soft); border: 1px solid var(--danger, #e05555); color: var(--text); }
+.resmon-banner b { color: inherit; }
+.resmon-banner .resmon-tip { color: var(--text-dim); font-size: var(--fs-sm); }
+.resmon-banner .btn { margin-left: auto; }
+
 /* ---------- 控制台 ---------- */
 #console { border-top: 1px solid var(--border); background: var(--console-bg); display: flex; flex-direction: column; height: 200px; }
 #console.collapsed { height: 34px; }

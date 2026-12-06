@@ -597,10 +597,51 @@ step('⑭ 4.4 features start')
   ok(/-cmoe/.test(startBlock) && /-ncmoe/.test(startBlock), 'MoE 支持 -cmoe（全部）与 -ncmoe N（前 N 层）')
 
   // (g) CONFIG_DEFAULTS 含新增键
+  const coreSrc0 = readFileSync(join(here, '..', 'server', 'core.mjs'), 'utf8')
+  const svcSrc0 = svcSrc
   ok('LLM_KV_QUANT' in core.CONFIG_DEFAULTS && 'LLM_CPU_MOE' in core.CONFIG_DEFAULTS
     && 'LLM_ROUTER' in core.CONFIG_DEFAULTS && 'LLM_ROUTER_MAX' in core.CONFIG_DEFAULTS,
     'CONFIG_DEFAULTS 含 KV/MoE/router 四个新键')
   ok('LLM_CTX_CAP' in core.CONFIG_DEFAULTS, 'CONFIG_DEFAULTS 含 LLM_CTX_CAP（4.5.22 上下文硬顶）')
+  // 5.1.4：MTP 总开关 + 自动卸载开关
+  ok('LLM_MTP' in core.CONFIG_DEFAULTS && 'LLM_AUTO_UNLOAD' in core.CONFIG_DEFAULTS,
+    'CONFIG_DEFAULTS 含 LLM_MTP / LLM_AUTO_UNLOAD（5.1.4 用户要求）')
+  ok(typeof core.mtpEnabled === 'function', 'mtpEnabled() 导出（MTP 总开关）')
+  ok(/mtpEnabled\(\) \? mtpFor\(p\) : null/.test(coreSrc0), 'buildLlmPreset 的 MTP 受总开关控制')
+  ok(/mtpEnabled\(\)\) \? null : mtpFor\(\)/.test(svcSrc0), '单模型 startLlm 的 MTP 受总开关控制')
+  // 5.1.4：bench 支持 MTP 维度
+  const benchSrc = readFileSync(join(here, '..', 'server', 'bench.mjs'), 'utf8')
+  ok(/params\.mtp === true/.test(benchSrc) && /--spec-type/.test(benchSrc) && /--spec-draft-model/.test(benchSrc),
+    'bench 引擎按组合挂 MTP 草稿头')
+  ok(/mtps/.test(benchSrc) && /MTP 开/.test(benchSrc), 'bench 组合含 MTP 维度与标签')
+  // 5.1.7：load-mode 必须真下发给 llama-server（原来只写标签、两组参数完全一样）
+  ok(/export function buildLlamaArgs/.test(benchSrc) && /--load-mode', 'none'/.test(benchSrc),
+    'bench 参数组装抽成 buildLlamaArgs 且真下发 --load-mode')
+  const benchMod = await import(pathToFileURL(join(here, '..', 'server', 'bench.mjs')).href)
+  const benchArgOf = (patch) => benchMod.buildLlamaArgs(join(FIXTURE, 'models', 'x.gguf'),
+    { ctx: 4096, loadMode: 'none', kvQuant: 'q8_0', cpuMoe: '', extraArgs: '', mtp: false, ...patch })
+  const argsNone = benchArgOf({})
+  const argsAuto = benchArgOf({ loadMode: '' })
+  ok(argsNone[argsNone.indexOf('--load-mode') + 1] === 'none', 'load-mode none → 传 --load-mode none')
+  ok(!argsAuto.includes('--load-mode'), '默认加载 → 不传 --load-mode（走 llama.cpp 默认 mmap）')
+  const argsMoe = benchArgOf({ cpuMoe: '5' })
+  ok(argsMoe[argsMoe.indexOf('-ncmoe') + 1] === '5', 'cpuMoe 数字 → 传 -ncmoe N')
+  ok(/autoMoeLayers\(join\(DIRS\.models, modelName\)\)/.test(benchSrc), '详细模式把「自动」算出的层数也纳入组合（5.1.7）')
+  ok(/VRAM_SOFT_LIMIT = 0\.95/.test(benchSrc), '显存软线 95%（与 Auto 卸专家目标线一致，5.1.7）')
+  // 5.1.4：资源监控模块接进状态接口
+  const resmonSrc = readFileSync(join(here, '..', 'server', 'resmon.mjs'), 'utf8')
+  ok(/export function getResMon/.test(resmonSrc) && /VRAM_CRIT_PCT/.test(resmonSrc), 'resmon 模块导出 getResMon 与阈值')
+  const mainSrc0 = readFileSync(join(here, '..', 'server', 'main.mjs'), 'utf8')
+  ok(/resmon: resmon\.getResMon\(\)/.test(mainSrc0) && /resmon\.startResMon\(\)/.test(mainSrc0),
+    '/api/status 带 resmon 且启动时开采样')
+  // 5.1.5：MoE「自动卸专家层」
+  ok(/export function autoMoeLayers/.test(coreSrc0) && /export function effectiveCpuMoe/.test(coreSrc0)
+    && /export function bumpAutoMoeOverride/.test(coreSrc0), 'core 导出 autoMoeLayers/effectiveCpuMoe/bumpAutoMoeOverride')
+  ok(/n-cpu-moe = /.test(coreSrc0) && /cpu-moe = 1/.test(coreSrc0), 'preset 逐模型写 n-cpu-moe / cpu-moe（修 router 模式不生效）')
+  ok(/effectiveCpuMoe\(modelPath\(\)\)/.test(svcSrc0), '单模型 startLlm 走 effectiveCpuMoe（支持 auto）')
+  ok(/resmon\.setEnforceImpl/.test(mainSrc0) && /bumpAutoMoeOverride\(id, step\)/.test(mainSrc0),
+    'main 注入 MoE 自动升级执行器（按实测超线量补层并重启模型）')
+  ok(/setEnforceImpl/.test(resmonSrc) && /AUTO_MOE_STREAK/.test(resmonSrc), 'resmon 支持 MoE 自动升级（连续超 95% 触发）')
 
   // (h) 前端接线：5.1.0 起模型级参数（ctx/KV/MoE/额外参数）搬到模型页，
   //     设置页只留服务级参数（router 等）；模型页要有参数区/测试面板/结果区。
@@ -621,7 +662,17 @@ step('⑭ 4.4 features start')
     '测试模式是下拉菜单且带三个方案的悬停介绍')
   ok(/id="mp-extra-preset"/.test(htmlSrc) && /value="custom"/.test(htmlSrc),
     '额外参数是下拉（常用项 + 自定义…）')
-  ok(/id="bench-res-model"/.test(htmlSrc) || /id="bench-tested-sel"/.test(htmlSrc), '测试结果区有模型标识/下拉')
+  // 5.1.4：用户要求去掉结果区自己的模型下拉（统一跟随顶部选中模型）
+  ok(/id="bench-results"/.test(htmlSrc) && !/id="bench-tested-sel"/.test(htmlSrc),
+    '测试结果区跟随顶部模型（5.1.4 去掉了结果区自己的下拉）')
+  // 5.1.4：MTP 开关 + 上下文上限可自定义 + 资源告警横幅
+  ok(/id="mp-mtp"/.test(htmlSrc) && /id="mp-ctx-custom"/.test(htmlSrc), '模型页有 MTP 开关与自定义上下文上限输入')
+  ok(/id="be-mtp-on"/.test(htmlSrc) && /id="be-mtp-off"/.test(htmlSrc), '专家模式有 MTP 开/关勾选')
+  ok(/id="resmon-banner"/.test(htmlSrc) && /resmonBanner|renderResMonBanner/.test(appSrc), 'GUI 有显存/内存告警横幅')
+  // 5.1.5：MoE 下拉要有「自动」档（用户要求）
+  ok(/const autoBase = autoMoeLayers\(modelArg\)/.test(coreSrc0), 'bump 从实际生效值起算（否则 +1 会被 auto 值吃掉、来回重启不收敛）')
+  ok(/COMMON_CTX/.test(appSrc) && /value="custom">自定义…/.test(appSrc), '上下文档位有常用 K 档 + 自定义手填（5.1.6）')
+  ok(/<option value="auto">自动/.test(htmlSrc), '模型页 MoE 下拉有「自动（显存超 95% 卸专家层）」选项')
   ok(/id="res-gpu-bar"/.test(htmlSrc) && /id="res-mem-bar"/.test(htmlSrc),
     '模型页有显存/内存占用条')
   ok(/api\/bench\/start/.test(appSrc) && /api\/bench\/events/.test(appSrc),
@@ -688,12 +739,36 @@ step('⑭ 4.4 features start')
   ok(secA.includes('/') && !secA.includes('mmproj = ' + 'D:\\'), 'preset 里的路径用正斜杠（反斜杠有被当转义的风险）')
   ok(/mmprojFor\(p\) !== null/.test(coreSrc), 'syncSettings 逐模型声明图像输入能力')
   ok(/!router && mmproj/.test(svcSrc), 'router 模式不传全局 --mmproj（会强加给目录里所有模型）')
-  ok(/mmprojFor, syncSettings/.test(svcSrc), 'services.mjs 从 core.mjs 导入了 mmprojFor')
+  ok(/mmprojFor.*?syncSettings/.test(svcSrc), 'services.mjs 从 core.mjs 导入了 mmprojFor')
   // 4.5.2：视觉声明键名必须是 `input`——harness llm-pi-ai（openai-completions 路由）模型条目 schema 只认 input；
   // 写 inputModalities（llm-deepseek 时代遗留键）会被静默忽略 → 运行中的 dsh 把本地模型当纯文本，
   // 会话带图必 UNSUPPORTED_CONTENT（2026-10-06 定位，10-05 首轮 VL-8B 带图失败同根因）。
   ok(/input: \['text', 'image'\]/.test(coreSrc), 'syncSettings 用 `input` 键声明图像输入能力（llm-pi-ai 只认 input）')
   ok(!/inputModalities:/.test(coreSrc), 'syncSettings 不再写遗留键 inputModalities（会被 llm-pi-ai 忽略）')
+
+  // (j4) 5.1.3：MTP 投机解码草稿头——与 mmproj 同约定（<ROOT>\mtp\mtp-<模型名>.gguf 精确匹配），
+  // router 模式由 preset 逐模型节携带 spec-type/spec-draft-model，单模型模式走命令行。
+  const fMtp = join(FIXTURE, 'mtp')
+  mkdirSync(fMtp, { recursive: true })
+  writeFileSync(join(fMtp, 'mtp-TestModel-A.gguf'), Buffer.alloc(1024))
+  // 干扰项：名字前缀对得上但不是精确匹配的草稿头（另一量化档），不能误挂
+  writeFileSync(join(fMtp, 'mtp-TestModel-A-BF16.gguf'), Buffer.alloc(1024))
+  ok(core.mtpFor(gguf1) !== null && core.mtpFor(gguf1).endsWith('mtp-TestModel-A.gguf'),
+    'mtpFor：精确匹配的草稿头 → 找到（且不被近似名干扰）')
+  ok(core.mtpFor(gguf2) === null, 'mtpFor：没配草稿头的模型 → null（不能错挂）')
+  const preset3 = core.buildLlmPreset()
+  const tx3 = readFileSync(preset3.file, 'utf8')
+  const secM = tx3.split('[TestModel-A]')[1]?.split('\n[')[0] ?? ''
+  const secN = tx3.split('[TestModel-B]')[1]?.split('\n[')[0] ?? ''
+  ok(/spec-type = draft-mtp/.test(secM) && secM.includes('mtp-TestModel-A.gguf'),
+    'preset 在配了草稿头的节里写 spec-type/spec-draft-model')
+  ok(!/spec-type|spec-draft-model/.test(secN), 'preset 不给没配草稿头的模型写 spec 键')
+  ok(secM.includes('/') && !secM.includes('spec-draft-model = ' + 'D:\\'), 'preset 里草稿头路径用正斜杠（反斜杠有被当转义的风险）')
+  ok(/!router && mtp/.test(svcSrc), 'router 模式不传全局 --spec-draft-model（逐模型 preset 才生效）')
+  ok(/--spec-type', 'draft-mtp'/.test(svcSrc), '单模型模式传 --spec-type draft-mtp --spec-draft-model')
+  ok(/mtpFor.*?syncSettings/.test(svcSrc), 'services.mjs 从 core.mjs 导入了 mtpFor')
+  // 5.1.4：MTP 总开关也要导入（关掉加速时连草稿头都不挂）
+  ok(/mtpEnabled/.test(svcSrc.slice(0, svcSrc.indexOf('export async function startLlm'))), 'services.mjs 导入了 mtpEnabled')
 
   // (j3) 4.5.22：LLM_CTX_CAP 上下文硬顶（用户要求把自动算出的 311296 压到 262144）
   await api('PUT', '/api/config', { LLM_CTX_CAP: '16384' })

@@ -23,6 +23,7 @@ import {
   DIRS, ROOT, readConfig, writeConfig, ensureDirs, logPath, modelPath, syncSettings, tcpPortBusy,
   waitPortFree, sleep, LAUNCHER_VERSION, resolveCtx, resolveMaxTokens, probeModel, setAutoStart, isAutoStart,
   estimateVram, ctxForModel,
+  bumpAutoMoeOverride, autoMoeLayers, moePerLayerMiB,
   isRouterMode,
 } from './core.mjs'
 import * as services from './services.mjs'
@@ -34,6 +35,7 @@ import * as bench from './bench.mjs'
 import * as launcherUpdate from './launcher-update.mjs'
 import * as sessions from './sessions.mjs'
 import { enablePlugins, runChecks } from './preflight.mjs'
+import * as resmon from './resmon.mjs'
 
 const TOKEN_FILE = join(DIRS.logs, 'launcher.token')
 const token = crypto.randomBytes(24).toString('hex')
@@ -239,6 +241,8 @@ route('GET', /^\/api\/status$/, async (req, res) => {
     disk,
     // 4.2：最近一次启动前体检的结论（未体检过为 null）
     preflight: preflightSummary(),
+    // 5.1.4：显存/内存监控（用户要求「不能任由显存内存爆满，至少要警告」）
+    resmon: resmon.getResMon(),
   })
 })
 
@@ -875,6 +879,35 @@ export function startServer({ port = 0, onRelaunch = null } = {}) {
         if (!restored && process.argv.includes('--silent')) void ensureAutoStartServices()
         // D（4.5）：Auto 兜底看门狗——本地模型挂掉 >30s 时自动切会话到云端
         services.startWatchdog()
+        // 5.1.4：显存/内存监控。LLM_AUTO_UNLOAD=1 时严重吃紧自动卸载 router 里已加载的模型；
+        // 否则只警告（GUI 横幅提示），不误踢用户正在用的模型。
+        resmon.setUnloadImpl(async () => {
+          const models = await services.routerModels()
+          if (!models) return { ok: false, reason: '非 router 模式，不自动卸载' }
+          const loaded = models.filter(m => m.loaded)
+          if (!loaded.length) return { ok: false, reason: '没有已加载的模型' }
+          for (const m of loaded) await services.routerUnloadModel(m.id).catch(() => {})
+          return { ok: true, unloaded: loaded.map(m => m.id) }
+        })
+        // 5.1.5：MoE 自动卸专家层 —— auto 模式下显存持续 ≥95% 时按实测超线量补层并重启模型
+        resmon.setEnforceImpl(async (vram) => {
+          if (String(readConfig().LLM_CPU_MOE ?? '').trim().toLowerCase() !== 'auto') {
+            return { ok: false, reason: '非 auto 模式' }
+          }
+          const models = await services.routerModels()
+          const loaded = (models ?? []).filter(m => m.loaded)
+          // router 没加载任何模型时（单模型模式 / 未加载）就用当前 LLM_MODEL 兜底
+          const targets = loaded.length ? loaded.map(m => m.id) : [modelPath().split(/[\\/]/).pop().replace(/\.gguf$/i, '')]
+          // 实测超线多少 → 换算成还要再加几层（一次收敛，不搞「每次只加一层」的来回折腾）
+          const perLayer = moePerLayerMiB()
+          const overMiB = (Number(vram?.usedMiB) || 0) - (Number(vram?.totalMiB) || 0) * 0.95
+          const step = perLayer > 0 && overMiB > 0 ? Math.max(1, Math.ceil(overMiB / perLayer)) : 1
+          const applied = targets.map(id => ({ model: id, ncmoe: bumpAutoMoeOverride(id, step) }))
+          await services.restartLlm()
+          console.log(`[launcher] MoE 自动卸专家层：超线 ${Math.round(overMiB)}MiB → +${step} 层 ${JSON.stringify(applied)}（已重启本地模型）`)
+          return { ok: true, step, applied }
+        })
+        resmon.startResMon()
         // 4.4.5：恢复上次未结束的下载任务（重启前 running → paused，可续传）
         const restoredDl = downloads.restoreTasks()
         if (restoredDl > 0) console.log(`[launcher] 恢复了 ${restoredDl} 个未完成的下载任务（可续传）`)

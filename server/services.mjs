@@ -13,7 +13,7 @@ import { join } from 'node:path'
 import { EventEmitter } from 'node:events'
 import {
   DIRS, ROOT, readConfig, writePid, readPid, clearPid, clearPidIf, logPath, logTail,
-  nodeExe, llmBaseUrl, modelPath, modelId, mmprojPath, mmprojFor, syncSettings, killProcessTree,
+  nodeExe, llmBaseUrl, modelPath, modelId, mmprojPath, mmprojFor, mtpFor, mtpEnabled, effectiveCpuMoe, syncSettings, killProcessTree,
   tcpPortBusy, freePortAfter, sleep, portHolderPids, waitPortFree, resolveCtx,
   isRouterMode, listGgufNames, writeLlmRun, clearLlmRun, runningLlmRun, buildLlmPreset,
   readProfileEntry,
@@ -256,6 +256,11 @@ export async function startLlm() {
   // 所有模型（投影器与模型不匹配 → 加载失败）。router 的视觉能力改由 preset.ini 的
   // 逐模型节携带（见 buildLlmPreset）；这里的 mmproj 只管单模型模式。
   const mmproj = router ? null : mmprojFor()
+  // 5.1.3：MTP 投机解码草稿头。单模型模式走命令行（--spec-type draft-mtp --spec-draft-model）；
+  // router 模式由 preset.ini 的逐模型节携带（buildLlmPreset 写 spec-type/spec-draft-model），
+  // 与 mmproj 同一思路——全局挂会强加给目录里所有模型。
+  // 5.1.4：受 LLM_MTP 总开关控制（用户可在模型页关掉加速）。
+  const mtp = (router || !mtpEnabled()) ? null : mtpFor()
   if (await tcpPortBusy(cfg.LLM_HOST, Number(cfg.LLM_PORT))) {
     // 端口被「同一个」本地模型占着（如 dsh-tasks 插件 Auto 本地切换启动的实例）：
     // 提示用「重启本地模型」，而不是误导用户去改端口号。
@@ -298,9 +303,10 @@ export async function startLlm() {
   const kvq = String(cfg.LLM_KV_QUANT ?? '').trim()
   if (kvq) args.push('-ctk', kvq, '-ctv', kvq, '-fa', 'on')
   // 4.4：MoE 专家层放内存（为将来的 MoE 模型预留）。
-  const moe = String(cfg.LLM_CPU_MOE ?? '').trim().toLowerCase()
-  if (moe === 'all') args.push('-cmoe')
-  else if (/^\d+$/.test(moe) && Number(moe) > 0) args.push('-ncmoe', moe)
+  // 5.1.5：'auto' 由 effectiveCpuMoe 折算成具体层数（显存超 95% 时自动卸专家层）。
+  const moeEff = effectiveCpuMoe(modelPath())
+  if (moeEff.mode === 'all') args.push('-cmoe')
+  else if (moeEff.mode === 'layers' && moeEff.layers > 0) args.push('-ncmoe', String(moeEff.layers))
   // 额外参数（config\launcher.env 的 LLM_EXTRA_ARGS，空格分隔）。
   // 用于关掉推理模型的思考链等：见 core.mjs CONFIG_DEFAULTS 里的说明。
   const extraArgs = String(cfg.LLM_EXTRA_ARGS ?? '').trim()
@@ -308,6 +314,8 @@ export async function startLlm() {
   // 视觉：单模型模式在这里全局挂投影器（llama-server 支持图像/视频输入 image_url）；
   // router 模式由 preset.ini 的逐模型节负责（见 buildLlmPreset）。
   if (!router && mmproj) args.push('--mmproj', mmproj)
+  // 5.1.3：MTP 草稿头（单模型模式）。实测 +18% 解码速度，接受率 40~59%。
+  if (!router && mtp) args.push('--spec-type', 'draft-mtp', '--spec-draft-model', mtp)
   const proc = spawn(exe, args, {
     cwd: DIRS.llm,
     stdio: ['ignore', 'pipe', 'pipe'],

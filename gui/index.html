@@ -42,6 +42,8 @@
   </aside>
 
   <main id="main">
+    <!-- 5.1.4：显存/内存告警横幅（全局，任何页面都可见；平时隐藏） -->
+    <div id="resmon-banner" class="resmon-banner hidden"></div>
     <!-- ============ 主页 ============ -->
     <section id="page-home" class="page active">
       <div class="page-head">
@@ -200,7 +202,16 @@
           <div class="mp-field">
             <label>上下文上限 <span class="pill green" id="mp-ctx-pill" style="display:none"></span></label>
             <select id="mp-ctx"></select>
-            <span class="form-hint" id="mp-ctx-hint">来自「参数测试」的实测记录；未测试的模型回退公式值</span>
+            <input type="number" id="mp-ctx-custom" min="2048" step="1024" placeholder="手填 token 数，如 262144" style="margin-top:6px;display:none">
+            <span class="form-hint" id="mp-ctx-hint">常用档位（K 为单位）；选「自定义…」可手填任意 token 数</span>
+          </div>
+          <div class="mp-field">
+            <label>MTP 投机解码加速</label>
+            <select id="mp-mtp">
+              <option value="1">开启（有匹配草稿头时自动挂载，推荐）</option>
+              <option value="0">关闭（不挂草稿头）</option>
+            </select>
+            <span class="form-hint" id="mp-mtp-hint">草稿头放在 mtp\ 目录、按模型名精确匹配；实测解码约 +18%</span>
           </div>
           <div class="mp-field">
             <label>KV 缓存压缩</label>
@@ -215,6 +226,7 @@
             <label>MoE 专家卸内存</label>
             <select id="mp-moe">
               <option value="">不启用（默认）</option>
+              <option value="auto">自动（显存超 95% 时自动卸专家层）</option>
               <option value="all">全部放内存</option>
               <option value="1">前 1 层</option>
               <option value="2">前 2 层</option>
@@ -222,6 +234,7 @@
               <option value="6">前 6 层</option>
               <option value="8">前 8 层</option>
             </select>
+            <span class="form-hint" id="mp-moe-hint">自动：按实测/公式算出需要卸几层，运行中若仍超 95% 会再加一层并重启模型</span>
           </div>
           <div class="mp-field">
             <label>额外参数</label>
@@ -247,8 +260,8 @@
       <!-- 参数测试（5.1.1：按顶部选定的引擎+模型执行） -->
       <div class="section-title">参数测试 <span class="section-note" id="bench-target-note">按上方选定的引擎 + 模型执行</span></div>
       <div class="bench-panel">
-        <div class="bench-desc" id="bench-desc-simple"><b>简单测试（约 5 分钟 / 3 组）</b>：load-mode（none/默认）、KV 压缩（q8_0/f16）、ctx 上限实测。装完新模型快速摸底。</div>
-        <div class="bench-desc hidden" id="bench-desc-full"><b>详细测试（约 15 分钟 / 9 组）</b>：简单全部 + MoE 专家档逐层扫描（不卸/2/4/6）+ 页面文件压力记录。</div>
+        <div class="bench-desc" id="bench-desc-simple"><b>简单测试（约 8 分钟 / 4 组）</b>：load-mode（none/默认）、KV 压缩（q8_0/f16）、MTP 加速开/关对比。装完新模型快速摸底。</div>
+        <div class="bench-desc hidden" id="bench-desc-full"><b>详细测试（约 20 分钟 / 10 组）</b>：简单全部 + MoE 专家档逐层扫描（不卸/2/4/6）+ MTP × 卸层组合 + 页面文件压力记录。</div>
         <div class="bench-expert hidden" id="bench-expert">
           <div class="bench-expert-title"><b>专家模式</b>：勾选参数做笛卡尔积组合</div>
           <div class="bench-expert-grid">
@@ -270,6 +283,11 @@
               <label class="checkbox-label"><input type="checkbox" id="be-cm-4"> ncmoe 4</label>
               <label class="checkbox-label"><input type="checkbox" id="be-cm-6"> ncmoe 6</label>
             </div>
+            <div>
+              <div class="bench-expert-col">MTP 加速</div>
+              <label class="checkbox-label"><input type="checkbox" id="be-mtp-off" checked> 关</label>
+              <label class="checkbox-label"><input type="checkbox" id="be-mtp-on"> 开（需匹配草稿头）</label>
+            </div>
           </div>
           <div class="bench-expert-extra">
             <span>ctx 上限：</span><input type="number" id="be-ctx" style="width:120px">
@@ -288,10 +306,8 @@
         </div>
       </div>
 
-      <!-- 测试结果（默认跟随顶部选中模型；也可在这里直接切换看其他已测模型） -->
-      <div class="section-title">测试结果
-        <select id="bench-tested-sel" style="max-width:360px"></select>
-      </div>
+      <!-- 测试结果（5.1.4：按顶部选中的模型显示，去掉结果区自己的下拉） -->
+      <div class="section-title">测试结果 <span class="section-note">按上方选中的模型显示</span></div>
       <div id="bench-results" class="bench-results"><div class="notice">还没有测试记录。选模型点「开始测试」。</div></div>
 
       <!-- 5.0.1：下载任务区已从模型页移除（用户要求），仅保留导航徽标提示有任务在跑 -->
