@@ -23,15 +23,24 @@ $ErrorActionPreference = 'Stop'
 $env:GIT_TERMINAL_PROMPT = '0'
 $env:GCM_INTERACTIVE = 'never'
 $env:GIT_ASKPASS = 'echo'
-function Get-PushAuthArgs {
+# 2026-12-06 修（v5.1.7 实际踩到）：原来把 `-c credential.helper= -c http.extraheader=...`
+# 作为参数数组传给 git，PowerShell 5.1 的 Start-Process 会把它 join 成一个字符串 →
+# git 报 `unknown option: -c credential.helper= -c http...`，main 和 tag 都推不上去。
+# 改用 git 原生支持的**环境变量配置**（GIT_CONFIG_COUNT/KEY/VALUE），完全不往命令行塞参数：
+# Start-Process 会继承环境变量，行为稳定。注意 Windows 上环境变量不能设为空字符串
+# （设空等于删除），所以只配 extraheader 这一条即可，git 拿到 Authorization 就不会再问凭据。
+function Enable-PushAuthEnv {
   try {
     $t = (& gh auth token 2>$null | Select-Object -First 1)
     if ($t -and $t.Trim().Length -gt 10) {
       $b64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("x-access-token:$($t.Trim())"))
-      return @('-c', 'credential.helper=', '-c', "http.https://github.com.extraheader=AUTHORIZATION: basic $b64")
+      $env:GIT_CONFIG_COUNT = '1'
+      $env:GIT_CONFIG_KEY_0 = 'http.https://github.com/.extraheader'
+      $env:GIT_CONFIG_VALUE_0 = "AUTHORIZATION: basic $b64"
+      return $true
     }
   } catch { }
-  return @()
+  return $false
 }
 
 $root = Split-Path -Parent $PSScriptRoot
@@ -109,17 +118,22 @@ Write-Host "[publish] manifest -> $zipUrl"
 # 顺序很重要（2026-09-24 踩坑）：必须**先提交 manifest、再打 tag**。
 # 之前 tag 打在 manifest 提交之前，导致 tag/Release 指向的提交里 manifest 还是上一个版本，
 # 而「检查更新」读的是 main 分支上的 launcher-manifest.json —— 版本对不上。
-$r = Run-Git add launcher-manifest.json
+# 2026-12-06 修（v5.1.1/v5.1.2/v5.1.3/v5.1.7 都踩到）：原来只 `git add launcher-manifest.json`，
+# 于是代码改动全留在工作区、tag 打在只含 manifest 的提交上（线上代码比 tag 落后）。
+# 现在整树 add（.gitignore 已排除 dist/、logs/、backup-* 等非发布产物）。
+$r = Run-Git add -A
 if ($r.Code -ne 0) { throw "git add 失败`n$($r.Out)" }
 $r = Run-Git diff --cached --quiet
 if ($r.Code -ne 0) {
-  $r = Run-Git commit -m "Release $tag manifest"
+  $r = Run-Git commit -m "Release $tag（代码 + manifest）"
   if ($r.Code -ne 0) { throw "git commit 失败`n$($r.Out)" }
 } else {
-  Write-Host '[publish] manifest 无变化，跳过提交'
+  Write-Host '[publish] 没有待提交的改动，跳过提交'
 }
 # 先推 main（manifest 已进去），确保 release/检查更新读到的 manifest 与本次版本一致
-$r = Run-Git ((Get-PushAuthArgs) + @('push', 'origin', 'main'))
+$authByEnv = Enable-PushAuthEnv
+if (-not $authByEnv) { Write-Host '[publish] 未取到 gh token，push 可能走凭据管理器（非交互下会失败）' }
+$r = Run-Git push origin main
 if ($r.Code -ne 0) { Write-Host "[publish] 警告: git push main 失败（可稍后手动重推）`n$($r.Out)" }
 # 再打 tag（此时指向已含新 manifest 的提交）；失败必须中断，否则会出现
 # 「远程 tag 指向旧提交」的错位（历史上发生过）
@@ -200,8 +214,20 @@ Invoke-RestMethod -Method Post -Uri "$upApi/releases/$relId/assets?name=launcher
 Write-Host "[publish] 已上传 launcher-manifest.json"
 
 # ---------- 9) 推 tag ----------
-$r = Run-Git ((Get-PushAuthArgs) + @('push', 'origin', $tag))
+$r = Run-Git push origin $tag
 if ($r.Code -ne 0) { throw "git push tag 失败（网络抖动时可手动重推）`n$($r.Out)" }
+# 2026-12-06 加：推送后核对「本地 tag = HEAD = 远程 tag = 远程 main」——v5.1.3 曾出现
+# 远程 tag 指向旧提交（gh release create 顺手在旧位置建了 tag，而我们的 push 又失败）。
+$headNow = ((Run-Git rev-parse HEAD).Out -replace '\s', '')
+$tagNow = ((Run-Git rev-parse "refs/tags/$tag").Out -replace '\s', '')
+$remoteTag = ((Run-Git ls-remote origin "refs/tags/$tag").Out -replace '\s', '')
+$remoteMain = ((Run-Git ls-remote origin refs/heads/main).Out -replace '\s', '')
+$headShort2 = $headNow
+if ($headNow.Length -ge 7) { $headShort2 = $headNow.Substring(0, 7) }
+if ($headNow -and $tagNow -and ($headNow -ne $tagNow)) { throw "自检失败：本地 tag 与 HEAD 不一致（tag=$tagNow head=$headNow）" }
+if ($remoteTag -and (-not $remoteTag.StartsWith($headNow))) { throw "自检失败：远程 tag 指向 $remoteTag，不是 HEAD $headNow" }
+if ($remoteMain -and (-not $remoteMain.StartsWith($headNow))) { throw "自检失败：远程 main 指向 $remoteMain，不是 HEAD $headNow" }
+Write-Host "[publish] 自检通过：tag / HEAD / 远程 tag / 远程 main 全部一致（$headShort2）"
 
 Write-Host ''
 Write-Host "[publish] 完成：$tag" -ForegroundColor Green
