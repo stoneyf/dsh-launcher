@@ -621,7 +621,7 @@ step('⑭ 4.4 features start')
     '测试模式是下拉菜单且带三个方案的悬停介绍')
   ok(/id="mp-extra-preset"/.test(htmlSrc) && /value="custom"/.test(htmlSrc),
     '额外参数是下拉（常用项 + 自定义…）')
-  ok(/id="bench-res-model"/.test(htmlSrc), '测试结果标题跟随选中模型')
+  ok(/id="bench-res-model"/.test(htmlSrc) || /id="bench-tested-sel"/.test(htmlSrc), '测试结果区有模型标识/下拉')
   ok(/id="res-gpu-bar"/.test(htmlSrc) && /id="res-mem-bar"/.test(htmlSrc),
     '模型页有显存/内存占用条')
   ok(/api\/bench\/start/.test(appSrc) && /api\/bench\/events/.test(appSrc),

@@ -288,8 +288,10 @@
         </div>
       </div>
 
-      <!-- 测试结果（跟随顶部选中的模型） -->
-      <div class="section-title">测试结果 <span id="bench-res-model" class="section-note" style="color:var(--text)"></span></div>
+      <!-- 测试结果（默认跟随顶部选中模型；也可在这里直接切换看其他已测模型） -->
+      <div class="section-title">测试结果
+        <select id="bench-tested-sel" style="max-width:360px"></select>
+      </div>
       <div id="bench-results" class="bench-results"><div class="notice">还没有测试记录。选模型点「开始测试」。</div></div>
 
       <!-- 5.0.1：下载任务区已从模型页移除（用户要求），仅保留导航徽标提示有任务在跑 -->

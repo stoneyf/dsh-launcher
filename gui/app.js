@@ -232,7 +232,6 @@ function goPage(name) {
     renderResBars()
     loadBenchData()      // 引擎/模型下拉在这里面统一渲染
     loadInstalled()      // 刷新模型列表 → 下拉
-    loadBenchResults(paramsModel ? paramsModel.replace(/\.gguf$/i, '') : '')
     bindBenchEvents()
   }
   if (name === 'settings') loadSettings()
@@ -379,11 +378,11 @@ function renderModelSelect() {
   if (!sel) return
   const models = status?.models ?? []
   const prev = paramsModel ?? sel.value
-  const testedIds = new Set(benchTestedCache.map(t => t.model))
   sel.innerHTML = models.length
     ? models.map(m => {
+        // 【5.1.1 修】tested 接口的 model 带 .gguf 后缀，统一去后缀比对
         const id = m.name.replace(/\.gguf$/i, '')
-        const t = benchTestedCache.find(x => x.model === id)
+        const t = benchTestedCache.find(x => (x.model ?? '').replace(/\.gguf$/i, '') === id)
         const tag = t?.bestDecodeTps ? `已测 ${t.bestDecodeTps} t/s` : '未测试'
         return `<option value="${esc(m.name)}">${esc(ggufBase(m.name))} · ${tag}</option>`
       }).join('')
@@ -399,9 +398,7 @@ function syncModelSelection() {
   const name = $('#bench-model')?.value ?? null
   paramsModel = name
   renderModelParams()
-  loadBenchResults(name ? name.replace(/\.gguf$/i, '') : '')
-  const note = $('#bench-res-model')
-  if (note) note.textContent = name ? `· ${ggufBase(name)}` : ''
+  renderBenchResults()   // 结果区下拉默认跟随顶部选中模型
   const target = $('#bench-target-note')
   if (target) {
     const eng = benchEngines.find(e => e.id === ($('#bench-engine')?.value ?? 'llamacpp'))
@@ -420,7 +417,8 @@ function renderModelParams() {
   $('#mp-title').textContent = `${base} 参数`
   // ctx 下拉：优先用该模型的历史实测档位（最近一次测试的所有组合），没有就放公式值
   const id = m.name.replace(/\.gguf$/i, '')
-  const hist = benchHistoryCache.find(h => h.model === id)
+  // 【5.1.1 修】历史 JSON 的 model 带 .gguf 后缀，统一去后缀比对
+  const hist = benchHistoryCache.find(h => (h.model ?? '').replace(/\.gguf$/i, '') === id)
   const ctxOptions = []
   const seen = new Set()
   if (hist) {
@@ -522,6 +520,7 @@ async function loadBenchData() {
     benchSupport = support ?? []
     benchTestedCache = tested ?? []
     renderBenchControls()
+    loadBenchResults()   // 拉全部历史 → 结果区下拉与表格
   } catch { /* 后端没起全就跳过 */ }
 }
 
@@ -650,8 +649,25 @@ async function loadBenchResults(modelName) {
 function renderBenchResults() {
   const box = $('#bench-results')
   if (!box) return
-  const model = paramsModel?.replace(/\.gguf$/i, '') ?? ''
-  const hist = benchHistoryCache.filter(h => h.model === model)
+  // 5.1.2：结果区有自己的模型下拉（默认跟随顶部选中，也可在这里切换看其他已测模型）
+  const sel = $('#bench-tested-sel')
+  if (sel) {
+    if (!benchTestedCache.length) {
+      sel.innerHTML = '<option value="">（暂无测试记录）</option>'
+    } else {
+      const cur = paramsModel?.replace(/\.gguf$/i, '') ?? ''
+      sel.innerHTML = benchTestedCache.map(t => {
+        const id = (t.model ?? '').replace(/\.gguf$/i, '')
+        return `<option value="${esc(id)}"${id === cur ? ' selected' : ''}>${esc(ggufBase(t.model))} · ${t.runs} 次测试${t.bestDecodeTps ? ` · 最快 ${t.bestDecodeTps} t/s` : ''}</option>`
+      }).join('')
+      if (![...sel.options].some(o => o.value === cur) && sel.options.length) sel.selectedIndex = 0
+    }
+  }
+  // 【5.1.1 修】结果 JSON 里 model 带 .gguf 后缀，paramsModel 也带——
+  // 之前一边去了后缀一边没去，永远匹配不上，测完显示「还没有测试记录」。统一按去后缀比对。
+  const picked = sel?.value || ''
+  const model = picked || (paramsModel?.replace(/\.gguf$/i, '') ?? '')
+  const hist = benchHistoryCache.filter(h => (h.model ?? '').replace(/\.gguf$/i, '') === model)
   if (!hist.length) {
     box.innerHTML = `<div class="notice">${model ? '该模型还没有测试记录。' : '还没有测试记录。'}选模型点「开始测试」。</div>`
     return
@@ -1280,6 +1296,7 @@ function bindEvents() {
   // 5.1.1 参数测试面板：模式改下拉（hover 出介绍），模型/引擎在顶部
   $('#bench-mode')?.addEventListener('change', onBenchModeChange)
   $('#bench-model')?.addEventListener('change', syncModelSelection)
+  $('#bench-tested-sel')?.addEventListener('change', renderBenchResults)
   $('#bench-engine')?.addEventListener('change', () => { renderBenchControls() })
   $('#mp-extra-preset')?.addEventListener('change', () => {
     const custom = $('#mp-extra-preset').value === 'custom'
