@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>DSH 启动器 V4</title>
+<title>DSH 启动器 V5</title>
 <link rel="icon" type="image/png" href="icon.png">
 <link rel="stylesheet" href="styles.css">
 <script>
@@ -20,12 +20,20 @@
 <body>
 <div id="app">
   <aside id="sidebar">
-    <div class="brand"><span class="brand-dot"></span>DSH 启动器 V4</div>
+    <div class="brand"><span class="brand-dot"></span>DSH 启动器 V5</div>
     <nav id="nav">
-      <a href="#home" class="nav-item active" data-page="home">🏠 主页</a>
-      <a href="#models" class="nav-item" data-page="models">📦 模型<span id="nav-dl-badge" class="nav-badge hidden"></span></a>
-      <a href="#settings" class="nav-item" data-page="settings">⚙️ 设置</a>
-      <a href="#maintain" class="nav-item" data-page="maintain">🛠️ 维护</a>
+      <a href="#home" class="nav-item active" data-page="home">
+        <svg class="nav-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 7 8 2.5 13.5 7"/><path d="M4 6.5v7h8v-7"/></svg>
+        主页</a>
+      <a href="#models" class="nav-item" data-page="models">
+        <svg class="nav-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M8 1.8 14 5v6l-6 3.2L2 11V5z"/><path d="M2 5l6 3 6-3M8 8v6.2"/></svg>
+        模型<span id="nav-dl-badge" class="nav-badge hidden"></span></a>
+      <a href="#settings" class="nav-item" data-page="settings">
+        <svg class="nav-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="2.2"/><path d="M8 1.8v2M8 12.2v2M1.8 8h2M12.2 8h2M3.6 3.6l1.4 1.4M11 11l1.4 1.4M12.4 3.6 11 5M5 11l-1.4 1.4"/></svg>
+        设置</a>
+      <a href="#maintain" class="nav-item" data-page="maintain">
+        <svg class="nav-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M9.5 2.5a3.5 3.5 0 0 0-4.4 4.4L2 10l2 2 3.1-3.1a3.5 3.5 0 0 0 4.4-4.4L9 7 7 5z"/></svg>
+        维护</a>
     </nav>
     <div class="sidebar-footer">
       <div class="mini-status" id="mini-status">连接中……</div>
@@ -125,42 +133,166 @@
 
     <!-- ============ 模型 ============ -->
     <section id="page-models" class="page">
-      <div class="page-head"><h1>模型管理</h1></div>
-      <div class="section-title">已安装模型</div>
-      <div id="router-box" class="router-box hidden"></div>
-      <div id="installed-list" class="model-grid">加载中……</div>
-      <div class="import-row">
-        <input type="text" id="import-path" placeholder="本地 GGUF 文件完整路径（如 D:\models\xxx.gguf）">
-        <button class="btn btn-sm" id="btn-import">导入本地 GGUF</button>
-      </div>
-      <!-- 下载任务独立成区：以前挂在「模型广场」的搜索结果容器里，一搜索就被清掉 -->
-      <div id="downloads-section" class="hidden">
-        <div class="section-title">下载任务 <span class="section-note" id="downloads-note"></span></div>
-        <div id="downloads-list" class="hub-files-list"></div>
-      </div>
-      <div class="section-title">模型广场 <label class="checkbox-label"><input type="checkbox" id="hub-allowlist"> 仅白名单仓库</label></div>
-      <div class="hub-search-row">
-        <input type="text" id="hub-query" placeholder="搜索 Hugging Face 模型（如 qwen3、coder）" value="">
-        <button class="btn btn-sm btn-primary" id="btn-hub-search">搜索</button>
-      </div>
-      <div class="hub-history" id="hub-history"></div>
-      <div id="hub-results" class="hub-list"></div>
-      <div style="margin-top:10px">
-        <button class="btn btn-sm hidden" id="btn-hub-more">加载更多</button>
-      </div>
-      <div id="hub-files" class="hub-files hidden">
-        <div class="section-title"><span id="hub-files-title">仓库文件</span> <button class="btn btn-ghost btn-xs" id="btn-hub-close">关闭</button></div>
-        <div id="hub-model-info" class="hub-model-info"></div>
-        <div class="hub-file-tools">
-          <input type="text" id="hub-file-filter" placeholder="筛选文件名（如 Q4_K_M）">
-          <select id="hub-file-sort">
-            <option value="size-asc">大小 小→大</option>
-            <option value="size-desc">大小 大→小</option>
-            <option value="name">名称</option>
-          </select>
+      <div class="page-head">
+        <h1>模型管理</h1>
+        <div class="page-actions">
+          <input type="text" id="import-path" placeholder="本地 GGUF 完整路径（如 D:\models\xxx.gguf）" style="width:320px">
+          <button class="btn btn-sm" id="btn-import">导入本地 GGUF</button>
         </div>
-        <div id="hub-files-list" class="hub-files-list"></div>
       </div>
+
+      <!-- 显存 / 内存占用条（5.1.0） -->
+      <div class="res-bars">
+        <div class="res-bar">
+          <div class="res-bar-head"><b id="res-gpu-name">显存</b><span class="res-bar-note" id="res-gpu-note"></span></div>
+          <div class="res-meter"><div class="res-meter-bar gpu" id="res-gpu-bar"></div></div>
+          <div class="res-bar-foot"><span>已用 <b id="res-gpu-used">—</b></span><span>空闲 <b id="res-gpu-free">—</b></span><span>总量 <b id="res-gpu-total">—</b></span></div>
+        </div>
+        <div class="res-bar">
+          <div class="res-bar-head"><b>内存</b><span class="res-bar-note" id="res-mem-note"></span></div>
+          <div class="res-meter"><div class="res-meter-bar mem" id="res-mem-bar"></div></div>
+          <div class="res-bar-foot"><span>已用 <b id="res-mem-used">—</b></span><span>可用 <b id="res-mem-avail">—</b></span><span>总量 <b id="res-mem-total">—</b></span></div>
+        </div>
+      </div>
+
+      <!-- 引擎与模型（5.1.1 置顶：参数区/测试/结果全部跟随这里的选择） -->
+      <div class="section-title">引擎与模型 <span class="section-note">未安装的引擎置灰 · 不支持的模型置灰</span></div>
+      <div class="mp-grid" style="grid-template-columns:1fr 1.4fr 1fr">
+        <div class="mp-field">
+          <label>推理引擎</label>
+          <select id="bench-engine"></select>
+        </div>
+        <div class="mp-field">
+          <label>模型</label>
+          <select id="bench-model"></select>
+        </div>
+        <div class="mp-field">
+          <label>测试模式</label>
+          <div class="tip-host">
+            <select id="bench-mode">
+              <option value="simple">简单 · 约5分钟</option>
+              <option value="full" selected>详细 · 约15分钟</option>
+              <option value="expert">专家 · 自选组合</option>
+            </select>
+            <div class="tooltip" id="tip-simple" style="display:none">
+              <b>简单测试 — 快速摸底</b>
+              固定 3 组参数：load-mode（none/默认）× KV 压缩（q8_0/f16），固定 ctx 上限。装完新模型先跑这个，5 分钟知道大致水平。
+              <div class="tip-meta"><span><b>3</b> 组参数</span><span><b>≈5</b> 分钟</span><span>新装模型摸底</span></div>
+            </div>
+            <div class="tooltip" id="tip-full" style="display:none">
+              <b>详细测试 — 全面扫描</b>
+              简单全部组合 + MoE 专家档逐层扫描（不卸/2/4/6）+ 页面文件压力记录。找出速度与显存的最佳平衡点。
+              <div class="tip-meta"><span><b>9</b> 组参数</span><span><b>≈15</b> 分钟</span><span>定最终运行参数</span></div>
+            </div>
+            <div class="tooltip" id="tip-expert" style="display:none">
+              <b>专家模式 — 自由组合</b>
+              自己勾选 load-mode、KV 压缩、MoE 卸内存、ctx 上限、额外参数，自动做笛卡尔积，组合数实时显示。
+              <div class="tip-meta"><span><b>自选</b> 组合数</span><span>按勾选算</span><span>针对性验证</span></div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 选中模型的参数区（5.1.0 从设置页搬来；5.1.1 跟随顶部模型下拉） -->
+      <div id="model-params" class="hidden">
+        <div class="section-title"><span id="mp-title">模型参数</span> <span class="section-note">改完点「应用」，重启本地模型生效</span></div>
+        <div class="mp-grid">
+          <div class="mp-field">
+            <label>上下文上限 <span class="pill green" id="mp-ctx-pill" style="display:none"></span></label>
+            <select id="mp-ctx"></select>
+            <span class="form-hint" id="mp-ctx-hint">来自「参数测试」的实测记录；未测试的模型回退公式值</span>
+          </div>
+          <div class="mp-field">
+            <label>KV 缓存压缩</label>
+            <select id="mp-kv">
+              <option value="">不压缩（f16，默认）</option>
+              <option value="q8_0">q8_0（省约一半显存，推荐）</option>
+              <option value="q5_0">q5_0</option>
+              <option value="q4_0">q4_0（省最多，略损精度）</option>
+            </select>
+          </div>
+          <div class="mp-field">
+            <label>MoE 专家卸内存</label>
+            <select id="mp-moe">
+              <option value="">不启用（默认）</option>
+              <option value="all">全部放内存</option>
+              <option value="1">前 1 层</option>
+              <option value="2">前 2 层</option>
+              <option value="4">前 4 层</option>
+              <option value="6">前 6 层</option>
+              <option value="8">前 8 层</option>
+            </select>
+          </div>
+          <div class="mp-field">
+            <label>额外参数</label>
+            <div style="display:flex;gap:8px">
+              <select id="mp-extra-preset" style="flex:1.1">
+                <option value="">（无）</option>
+                <option value="--load-mode none">--load-mode none</option>
+                <option value="--no-mmap">--no-mmap</option>
+                <option value="custom">自定义…</option>
+              </select>
+              <input type="text" id="mp-extra" placeholder="手输任意 llama.cpp 参数" style="display:none;flex:1.6">
+            </div>
+            <span class="form-hint">常用项直接选，「自定义…」可手输</span>
+          </div>
+          <div class="mp-actions">
+            <button class="btn btn-primary btn-sm" id="btn-mp-apply">应用并重启本地模型</button>
+            <button class="btn btn-sm" id="btn-mp-default">恢复默认</button>
+            <span class="msg" id="mp-msg"></span>
+          </div>
+        </div>
+      </div>
+
+      <!-- 参数测试（5.1.1：按顶部选定的引擎+模型执行） -->
+      <div class="section-title">参数测试 <span class="section-note" id="bench-target-note">按上方选定的引擎 + 模型执行</span></div>
+      <div class="bench-panel">
+        <div class="bench-desc" id="bench-desc-simple"><b>简单测试（约 5 分钟 / 3 组）</b>：load-mode（none/默认）、KV 压缩（q8_0/f16）、ctx 上限实测。装完新模型快速摸底。</div>
+        <div class="bench-desc hidden" id="bench-desc-full"><b>详细测试（约 15 分钟 / 9 组）</b>：简单全部 + MoE 专家档逐层扫描（不卸/2/4/6）+ 页面文件压力记录。</div>
+        <div class="bench-expert hidden" id="bench-expert">
+          <div class="bench-expert-title"><b>专家模式</b>：勾选参数做笛卡尔积组合</div>
+          <div class="bench-expert-grid">
+            <div>
+              <div class="bench-expert-col">load-mode</div>
+              <label class="checkbox-label"><input type="checkbox" id="be-lm-none" checked> none</label>
+              <label class="checkbox-label"><input type="checkbox" id="be-lm-default" checked> 默认(auto)</label>
+            </div>
+            <div>
+              <div class="bench-expert-col">KV 压缩</div>
+              <label class="checkbox-label"><input type="checkbox" id="be-kv-q8" checked> q8_0</label>
+              <label class="checkbox-label"><input type="checkbox" id="be-kv-q5"> q5_0</label>
+              <label class="checkbox-label"><input type="checkbox" id="be-kv-f16"> f16</label>
+            </div>
+            <div>
+              <div class="bench-expert-col">MoE 专家卸内存</div>
+              <label class="checkbox-label"><input type="checkbox" id="be-cm-0" checked> 不卸</label>
+              <label class="checkbox-label"><input type="checkbox" id="be-cm-2"> ncmoe 2</label>
+              <label class="checkbox-label"><input type="checkbox" id="be-cm-4"> ncmoe 4</label>
+              <label class="checkbox-label"><input type="checkbox" id="be-cm-6"> ncmoe 6</label>
+            </div>
+          </div>
+          <div class="bench-expert-extra">
+            <span>ctx 上限：</span><input type="number" id="be-ctx" style="width:120px">
+            <span>额外参数：</span><input type="text" id="be-extra" style="flex:1;min-width:180px" placeholder="--load-mode none">
+          </div>
+          <div class="form-hint" id="be-summary">—</div>
+        </div>
+        <div class="bench-start-row">
+          <button class="btn btn-primary" id="btn-bench-start">开始测试</button>
+          <button class="btn btn-sm btn-danger-ghost hidden" id="btn-bench-stop">停止</button>
+          <span class="form-hint">测试期间本地模型暂停、Harness 不受影响 · 可随时中断并自动恢复</span>
+        </div>
+        <div class="bench-progress hidden" id="bench-progress">
+          <div class="bench-progress-text"><span id="bench-progress-label">准备中……</span><span id="bench-progress-tps"></span></div>
+          <div class="progress-outer"><div class="progress-inner" id="bench-progress-bar"></div></div>
+        </div>
+      </div>
+
+      <!-- 测试结果（跟随顶部选中的模型） -->
+      <div class="section-title">测试结果 <span id="bench-res-model" class="section-note" style="color:var(--text)"></span></div>
+      <div id="bench-results" class="bench-results"><div class="notice">还没有测试记录。选模型点「开始测试」。</div></div>
+
+      <!-- 5.0.1：下载任务区已从模型页移除（用户要求），仅保留导航徽标提示有任务在跑 -->
     </section>
 
     <!-- ============ 设置 ============ -->
@@ -174,16 +306,7 @@
         <div class="form-row"><label>启动后打开浏览器</label><label class="checkbox-label"><input type="checkbox" name="OPEN_BROWSER"></label></div>
         <h3>本地大模型</h3>
         <div class="form-row"><label>LLM_PORT</label><input name="LLM_PORT" type="number"></div>
-        <div class="form-row"><label>上下文长度 LLM_CTX</label><select name="LLM_CTX">
-          <option value="auto">自动（按显存计算，推荐）</option>
-          <option value="32768">32K</option>
-          <option value="65536">64K</option>
-          <option value="131072">128K</option>
-          <option value="196608">192K</option>
-          <option value="262144">256K（模型上限）</option>
-        </select></div>
-        <div class="form-hint" id="ctx-hint"></div>
-        <div class="form-hint" id="vram-hint"></div>
+        <div class="form-hint" style="margin-bottom:6px">模型级参数（上下文 / KV 压缩 / MoE 卸内存 / 额外参数）已移到<b>模型页</b>，跟着选中的模型走。</div>
         <div class="form-row"><label>最大输出 LLM_MAXTOKENS</label><select name="LLM_MAXTOKENS">
           <option value="auto">自动（用模型上限，推荐）</option>
           <option value="4096">4K</option>
@@ -196,21 +319,6 @@
         <div class="form-hint" id="maxtok-hint"></div>
         <div class="form-row"><label>GPU 层数 LLM_NGPU</label><input name="LLM_NGPU" type="number"></div>
         <div class="form-row"><label>并行数 LLM_PARALLEL</label><input name="LLM_PARALLEL" type="number"></div>
-        <div class="form-row"><label>KV 缓存压缩 LLM_KV_QUANT</label><select name="LLM_KV_QUANT">
-          <option value="">不压缩（f16，默认）</option>
-          <option value="q8_0">q8_0（省约一半显存，推荐）</option>
-          <option value="q5_0">q5_0</option>
-          <option value="q4_0">q4_0（省最多，略损精度）</option>
-        </select></div>
-        <div class="form-hint">压缩 KV 缓存：省下的显存会自动换成更大的上下文窗口。实测 Q6_K 开 q8_0 后从 29.6GB 降到 26.7GB，速度几乎无感。</div>
-        <div class="form-row"><label>MoE 专家放内存 LLM_CPU_MOE</label><select name="LLM_CPU_MOE">
-          <option value="">不启用（默认）</option>
-          <option value="all">全部放内存</option>
-          <option value="1">前 1 层</option>
-          <option value="4">前 4 层</option>
-          <option value="8">前 8 层</option>
-        </select></div>
-        <div class="form-hint">仅 MoE 模型（如 Qwen3.8-35B-A3B）有意义：把部分专家权重放内存，给显存腾地方。密集模型不用设。</div>
         <div class="form-row"><label>多模型热切换 LLM_ROUTER</label><select name="LLM_ROUTER">
           <option value="">自动（有本地模型就开，推荐）</option>
           <option value="1">开（router，models 目录全模型按需加载）</option>
@@ -219,8 +327,6 @@
         <div class="form-hint">开了「自动/开」之后，dsh 对话里的模型下拉框会列出 <code>models\</code> 目录里全部 gguf，选谁自动加载谁（每个模型各拿各的上下文）。</div>
         <div class="form-row"><label>同时驻留模型数 LLM_ROUTER_MAX</label><input name="LLM_ROUTER_MAX" type="number"></div>
         <div class="form-hint">router 模式有效：一次最多同时加载几个模型。本机 32GB 显存一次只装得下一个 27B，填 1 即可。</div>
-        <div class="form-row"><label>视觉投影器 LLM_MMPROJ</label><input name="LLM_MMPROJ" placeholder="如 models\mmproj-xxx.gguf（相对或绝对路径；留空 = 纯文本模型）"></div>
-        <div class="form-hint">mmproj 是视觉模型的投影器权重（.gguf）。配置后「启动/重启本地模型」会带 --mmproj 参数，且 Harness 允许向本地模型发送图片。</div>
         <div class="form-row"><label>API Key LLM_API_KEY</label><input name="LLM_API_KEY"></div>
         <h3>启动器</h3>
         <div class="form-row">
@@ -234,8 +340,7 @@
           <span class="form-hint">开机时自动启动本地大模型和 Harness（需「开机自动启动」已开启；点下方「保存」生效）</span>
         </div>
         <div class="form-row"><label>启动器端口 LAUNCHER_PORT</label><input name="LAUNCHER_PORT" type="number"></div>
-        <div class="form-row"><label>模型广场镜像 HUB_MIRROR</label><input name="HUB_MIRROR"></div>
-        <div class="form-row"><label>仅白名单仓库</label><label class="checkbox-label"><input type="checkbox" name="HUB_ALLOWLIST_ONLY"></label></div>
+        <div class="form-row"><label>模型下载镜像 HUB_MIRROR</label><input name="HUB_MIRROR"><span class="form-hint">手动下载 GGUF 时自动把 huggingface.co 链接改写到这个镜像（默认 hf-mirror.com，国内直连更快）</span></div>
         <div class="form-row"><label>更新源（清单地址）</label><input name="LAUNCHER_UPDATE_URL" placeholder="http(s) 或本地文件路径，留空用默认"></div>
         <div class="form-row"><label>下载代理 DOWNLOAD_PROXY</label><input name="DOWNLOAD_PROXY" placeholder="如 http://127.0.0.1:10808，留空为直连"></div>
         <div class="form-row">
@@ -265,7 +370,7 @@
       <div id="version-table" class="version-table"></div>
       <div class="section-title">启动器版本</div>
       <div class="version-row">
-        <span class="name">启动器 V4</span>
+        <span class="name">启动器 V5</span>
         <span class="ver">当前 <b id="launcher-version">—</b></span><a class="ver-notes" href="https://github.com/stoneyf/dsh-launcher" target="_blank" rel="noopener">github.com/stoneyf/dsh-launcher ↗</a>
         <span class="msg" id="launcher-msg"></span>
         <div class="actions">
@@ -287,7 +392,7 @@
         <b>DSH 启动器主要功能：</b>
         <ul>
           <li>一键启动 / 停止 / 重启 本地大模型（llama.cpp）与 Harness (dsh)；关窗收进托盘，服务后台不停</li>
-          <li>模型广场：搜索、下载、导入本地模型；按本机硬件推荐合适的量化</li>
+          <li>模型管理：导入本地 GGUF、多模型热切换（router）、删除；下载任务带断点续传（模型广场已移除）</li>
           <li>版本管理：harness / llama / node / 启动器 的更新、回滚、在已装版本与 GitHub 历史版本间切换</li>
           <li>开机自启（后台静默 + 托盘；可单独勾选「开机自动启动服务」自动拉起本地大模型和 Harness）、更新提示；对话删除已移到 Harness 网页端（右侧边栏「对话」标签）</li>
           <li>环境诊断、GPU 显存监控、控制台实时日志、深浅色主题</li>

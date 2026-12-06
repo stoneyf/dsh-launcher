@@ -12,7 +12,7 @@ import { spawnSync } from 'node:child_process'
 import { createRequire } from 'node:module'
 import net from 'node:net'
 
-export const LAUNCHER_VERSION = '4.5.18'
+export const LAUNCHER_VERSION = '5.1.1'
 
 const serverDir = dirname(fileURLToPath(import.meta.url))
 /** 根目录：默认取 server 上一级；DSH_LAUNCHER_ROOT 可覆盖（与传给 dsh 进程的同名变量一致，便于测试与外部发现）。 */
@@ -73,6 +73,9 @@ export const CONFIG_DEFAULTS = {
   LLM_ROUTER: '',
   // router 模式同时驻留的模型数上限。本机 32GB 显存一次只装得下一个 27B，故默认 1。
   LLM_ROUTER_MAX: '1',
+  // 4.5.22：上下文硬顶（token）。留空/0 = 不设上限（按显存的公式放开算）。
+  // 2026-12-05 用户要求「将上下文降低到 256k」→ launcher.env 里设 262144。
+  LLM_CTX_CAP: '',
   // 追加给 llama-server 的额外命令行参数（空格分隔）。默认留空 = 保持"思考"开启。
   // 历史：2026-09-24 这里曾是 '--reasoning off'，为修「DSH 端 llm-deepseek 按
   // thinking: disabled 构造请求、与回传的 reasoning_content 对不上（报
@@ -283,11 +286,17 @@ export function replaceYamlSection(content, sectionName, replacement) {
 
 /** 探测模型 gguf：原生上下文 + 每 token KV 缓存字节数。按模型路径缓存；python/gguf 缺失返回 null。
  *  @param {string} [modelArg] 要探测的 gguf 路径；缺省 = 当前 LLM_MODEL。
- *  4.4：router 模式要逐个模型探测（每个模型的 kv_per_token / max_output 不同），故支持传路径。 */
-const _probeCache = new Map()  // path -> result
+ *  4.4：router 模式要逐个模型探测（每个模型的 kv_per_token / max_output 不同），故支持传路径。
+ *  4.5.24：缓存按「路径 + 文件大小」失效。原来只按路径缓存，模型**正在下载**时探测会失败并把
+ *  null 永久缓存下来，于是下完之后该模型的上下文一直是兜底 131072（2026-12-05 实测：Q4 分片1
+ *  本该 327680，却写进 preset.ini 131072，重启启动器才恢复）。现在文件大小一变就重探。 */
+const _probeCache = new Map()  // path -> { result, size, mtimeMs }
 export function probeModel(modelArg) {
   const model = modelArg || modelPath()
-  if (_probeCache.has(model)) return _probeCache.get(model)
+  let sig = null
+  try { const st = statSync(model); sig = `${st.size}:${st.mtimeMs}` } catch { sig = null }
+  const hit = _probeCache.get(model)
+  if (hit && hit.sig === sig) return hit.result
   const py = join(serverDir, 'probe_model.py')
   let result = null
   if (existsSync(py) && existsSync(model)) {
@@ -299,7 +308,8 @@ export function probeModel(modelArg) {
       }
     } catch { /* 兜底：走固定上下文 */ }
   }
-  _probeCache.set(model, result)
+  // 探测失败（文件缺失/正在下载）不长期缓存：文件一变（sig 变化）就会重试。
+  _probeCache.set(model, { result, sig })
   return result
 }
 
@@ -322,13 +332,23 @@ export function isRouterMode() {
   return listGgufNames().length > 0
 }
 
-/** KV 缓存量化相对 f16 的占用系数（4.4）。q8_0 = 8bit/16bit = 0.5，依此类推。 */
+/** KV 缓存量化后「每 token 实际占用的显存」相对 f16 的系数（4.4）。
+ *
+ *  **不要按理论位宽算**（q8_0 不是 0.5、q5_0 不是 0.3125）。2026-12-05 用同一模型在两个
+ *  上下文长度上实测显存差（＝真实每 token 开销），结果都比理论值高得多：
+ *    · Qwen4-35B-A3B（qwen4exp，混合注意力）：f16 25,888 B/token（探针 22,528，×1.149）；
+ *      q8_0 17,530 B/token —— 相对 f16 只省 32%（理论 50%）。
+ *    · Qwen3.8-27B（密集）：q8_0 39,932 B/token，探针 69,632 → 系数 0.573（理论 0.5）。
+ *  原因：FA + 量化 KV 时 llama.cpp 还要按上下文预留 f16 反量化/临时缓冲，那块随上下文线性
+ *  增长、并不随量化缩小。按理论值估算 → 上下文算大 → 加载后爆显存（376832 那次实测占
+ *  30.5/32.6GB，超了本项目 90% 的上限）。
+ *  下面取值取「实测最坏情况」并留余量：q8_0 = 0.60（实测 0.573~0.778）、f16 = 1.15。 */
 export function kvQuantFactor() {
   const q = String(readConfig().LLM_KV_QUANT ?? '').trim().toLowerCase()
-  if (q === 'q8_0') return 0.5
-  if (q === 'q5_1' || q === 'q5_0') return 0.3125
-  if (q === 'q4_1' || q === 'q4_0') return 0.25
-  return 1  // '' / f16 / 未知值
+  if (q === 'q8_0') return 0.60
+  if (q === 'q5_1' || q === 'q5_0') return 0.42
+  if (q === 'q4_1' || q === 'q4_0') return 0.36
+  return 1.15  // '' / f16 / 未知值：探针的 kv_per_token 本身低估约一成半
 }
 
 /** 显存与上下文估算所针对的模型文件。
@@ -353,17 +373,57 @@ export function getTotalVramMiB() {
 /** KV 缓存可用的显存预算（**单一真相源**，resolveCtx 与 ctxForModel 共用）。
  *  两条约束取更小者：
  *   ① 总显存 − 模型占用 − 固定安全余量 1024MiB；
- *   ② 总显存的 95% − 模型占用（留 5% 给桌面/浏览器/其它程序）。
+ *   ② 总显存的 `VRAM_USAGE_RATIO` − 模型占用（留余量给桌面/浏览器/其它程序）。
  *  为什么要加 ②：实测 Qwen3-Coder-30B-A3B（24.5GB）只按 ① 算时占到了
  *  31966/32607 MiB（**97.9%**），只剩 0.6GB —— 桌面稍一用显存就有 OOM 风险。
- *  2026-11-01 用户拍板：95% → 90%。95% 时 35B 占 30127MiB、整卡只剩 507MiB，
- *  光看数字就像「显存炸了」，除 ComfyUI 借卡外任何一点分配都失败。 */
-const VRAM_USAGE_RATIO = 0.90
+ *  历史：95%（4.4.7）→ 90%（2026-11-01 用户拍板，整卡只剩 507MiB 太极端）
+ *  → 92%（2026-12-05 用户要求「维持上下文长度，显存上限改 92%」；上下文另有
+ *  LLM_CTX_CAP=262144 硬顶，放宽到 92% 不会让 Qwen4 的 ctx 变大，只是给其它
+ *  模型（27B 等）多一点空间、并让「满不满」的判定更贴近实际）。 */
+const VRAM_USAGE_RATIO = 0.92
 function kvBudgetFor(totalVram, modelVramMiB) {
   const byMargin = totalVram - modelVramMiB - 1024
   const byRatio = totalVram * VRAM_USAGE_RATIO - modelVramMiB
   return Math.min(byMargin, byRatio)
 }
+
+/** 模型权重里有多少 MiB **不进显存**（留在内存），上下文估算要把它扣掉。
+ *  ① probe.pinned_bytes：llama.cpp 恒定留在内存的大嵌入表（`per_layer_token_embd`，
+ *     Qwen4 有 14.31GiB），不管 -ngl 多少都不上显存；
+ *  ② probe.moe_bytes：LLM_CPU_MOE 指定把**前 N 层**（`-ncmoe N`）或**全部**（`-cmoe`）
+ *     的专家权重放内存。
+ *  2026-12-05 实测背景：不扣这两项时，Qwen4 按 39.47GiB「全进显存」估算，KV 预算被压到
+ *  723MiB → 上下文只给 65536；实际只占 25.2GB 显存（还有 7GB 空着），上下文白少了 5 倍。 */
+function cpuOffloadMiB(probe) {
+  if (!probe) return 0
+  const pinned = Number(probe.pinned_bytes) || 0
+  const moe = Number(probe.moe_bytes) || 0
+  const layers = Number(probe.block_count) || 0
+  const mode = String(readConfig().LLM_CPU_MOE ?? '').trim().toLowerCase()
+  let bytes = pinned
+  if (moe > 0 && layers > 0) {
+    if (mode === 'all') bytes += moe
+    else if (/^\d+$/.test(mode) && Number(mode) > 0) bytes += moe * Math.min(Number(mode), layers) / layers
+  }
+  return Math.round(bytes / 1048576)
+}
+
+/** 模型的权重总大小（MiB）——分片模型取**全部分片**之和（probe 已按文件名前缀汇总）。
+ *  探测不到才退回单文件体积。分片只算首个文件会少算一半以上。 */
+function modelTotalMiB(probe, modelPath) {
+  const probed = Number(probe?.total_bytes) || 0
+  if (probed > 0) return probed / 1048576
+  return existsSync(modelPath) ? statSync(modelPath).size / 1048576 : 0
+}
+
+/** 上下文硬顶（4.5.22）：LLM_CTX_CAP 设了正数时，算出来的上下文不超过它。
+ *  2026-12-05 用户要求「将上下文降低到 256k」——给自动公式一个上限，别让它把
+ *  311296 顶满显存；留出的余量给桌面/ComfyUI，也便于对比不同上下文的实际速度。 */
+function applyCtxCap(ctx) {
+  const cap = Number(readConfig().LLM_CTX_CAP) || 0
+  return cap > 0 ? Math.min(ctx, cap) : ctx
+}
+
 
 /** 解析上下文窗口：LLM_CTX=auto 时按显存自动计算（取能容纳的最大 16K 整数倍），否则用固定值。
  *  4.4：KV 缓存量化（LLM_KV_QUANT）后每 token 的 KV 占用按系数下降，
@@ -375,15 +435,16 @@ export function resolveCtx() {
   const target = vramTargetModelPath()
   const probe = probeModel(target)
   const totalVram = getTotalVramMiB()
-  const modelBytes = existsSync(target) ? statSync(target).size : 0
-  if (!probe?.kv_per_token || !totalVram || !modelBytes) return 131072  // 兜底：探测不到用 128K
+  const modelBytes = modelTotalMiB(probe, target)
+  if (!probe?.kv_per_token || !totalVram || !modelBytes) return applyCtxCap(131072)  // 兜底：探测不到用 128K
   const overheadMiB = 2000   // CUDA 上下文 + embedding + 计算图缓冲（实测 2.7~3.2GB，旧值 1536 偏小）
-  const modelVramMiB = modelBytes / 1048576 + mmprojMiB(target) + overheadMiB
+  const modelVramMiB = modelBytes - cpuOffloadMiB(probe) + mmprojMiB(target) + overheadMiB
   const kvBudgetMiB = kvBudgetFor(totalVram, modelVramMiB)
   if (kvBudgetMiB <= 0) return 8192
   const kvPerToken = probe.kv_per_token * kvQuantFactor()
   let ctx = Math.floor(kvBudgetMiB * 1048576 / kvPerToken)
   if (probe.native_context) ctx = Math.min(ctx, probe.native_context)  // 不超过模型原生上限
+  ctx = applyCtxCap(ctx)                  // 4.5.22：LLM_CTX_CAP 硬顶
   ctx = Math.floor(ctx / 16384) * 16384   // 向下取整到 16K 整数倍
   ctx = Math.max(ctx, 8192)               // 下限保护
   return ctx
@@ -392,19 +453,20 @@ export function resolveCtx() {
 /** 单模型自动上下文（B，4.5）：给定 gguf 路径，按「模型体积 + 剩余显存 + KV 压缩」算最大可容纳上下文。
  *  与 resolveCtx 同公式，但作用于任意模型文件（供 router 模式逐模型写 preset.ini）。
  *  @param {string} modelPath  gguf 文件绝对路径
- *  @returns {number} 上下文长度（16K 倍数，下限 8192，上限模型原生） */
+ *  @returns {number} 上下文长度（16K 倍数，下限 8192，上限模型原生/硬顶） */
 export function ctxForModel(modelPath) {
   const probe = probeModel(modelPath)
   const totalVram = getTotalVramMiB()
-  const modelBytes = existsSync(modelPath) ? statSync(modelPath).size : 0
-  if (!probe?.kv_per_token || !totalVram || !modelBytes) return 131072  // 兜底
+  const modelBytes = modelTotalMiB(probe, modelPath)
+  if (!probe?.kv_per_token || !totalVram || !modelBytes) return applyCtxCap(131072)  // 兜底（也受硬顶约束）
   const overheadMiB = 2000   // 实测：权重+mmproj+KV 之外仍占 2.7~3.2GB（旧值 1536 偏小）
-  const modelVramMiB = modelBytes / 1048576 + mmprojMiB(modelPath) + overheadMiB
+  const modelVramMiB = modelBytes - cpuOffloadMiB(probe) + mmprojMiB(modelPath) + overheadMiB
   const kvBudgetMiB = kvBudgetFor(totalVram, modelVramMiB)
   if (kvBudgetMiB <= 0) return 8192
   const kvPerToken = probe.kv_per_token * kvQuantFactor()
   let ctx = Math.floor(kvBudgetMiB * 1048576 / kvPerToken)
   if (probe.native_context) ctx = Math.min(ctx, probe.native_context)
+  ctx = applyCtxCap(ctx)                  // 4.5.22：LLM_CTX_CAP 硬顶
   ctx = Math.floor(ctx / 16384) * 16384
   return Math.max(ctx, 8192)
 }
@@ -415,11 +477,16 @@ export function ctxForModel(modelPath) {
  *  **必须无 BOM**（BOM 导致 llama.cpp 解析失败，实测）。
  *  @returns {{file:string, models:Array<{name:string, ctx:number}>}} */
 export function buildLlmPreset() {
+  // 5.1.0：有实测记录的模型，ctx 用实测值（不再按公式）——与 perModelVram 同一数据源。
+  let benchMap = null
+  try { benchMap = JSON.parse(readFileSync(join(DIRS.models, 'vram-estimate.json'), 'utf8')) } catch { /* 无实测 */ }
   const models = listGgufNames().map(name => {
     const p = join(DIRS.models, name)
+    const id = name.replace(/\.gguf$/i, '')
+    const b = benchMap?.[id]?.bench ?? null
     return {
-      name: name.replace(/\.gguf$/i, ''),
-      ctx: ctxForModel(p),
+      name: id,
+      ctx: b?.ctx ? Number(b.ctx) : ctxForModel(p),
       // 这个模型配套的视觉投影器（没配就是 null）——只写进它自己的节，不污染别的模型。
       mmproj: mmprojFor(p),
     }
@@ -432,7 +499,36 @@ export function buildLlmPreset() {
   }
   const file = join(DIRS.models, 'preset.ini')
   writeFileSync(file, lines.join('\n') + '\n', { encoding: 'utf8' })
+  // 逐模型显存预估一起落盘（和 preset 的 ctx 同一套公式），给 dsh-tasks 的「显存门禁」用。
+  // 那边原来按 gguf 体积 × 1.12 + 2500 猜，对分片模型/CPU 专家卸载会差很多（Qwen4 估 31360、
+  // 实测只要 30594，差 79MiB 就判成装不下、整轮走云端）。一个数字只有一处真相。
+  try {
+    writeFileSync(join(DIRS.models, 'vram-estimate.json'), JSON.stringify(perModelVram(), null, 2) + '\n', { encoding: 'utf8' })
+  } catch { /* 写不出来不影响 preset 本身 */ }
   return { file, models }
+}
+
+/** 逐模型显存预估（与 preset 的 ctx 同源）：id(=文件名去 .gguf) → {ctx, modelMiB, kvMiB, totalMiB}。
+ *  totalMiB 就是「这个模型按当前配置加载后大概占多少显存」，dsh-tasks 的门禁直接拿它当需求。
+ *  5.1.0：若该模型有实测记录（bench 字段，由 server\bench.mjs 测试后写入），
+ *  ctx 以实测为准（用户要求「不再用公式计算，直接参考实测结果」）。 */
+export function perModelVram() {
+  const out = {}
+  let benchMap = null
+  try { benchMap = JSON.parse(readFileSync(join(DIRS.models, 'vram-estimate.json'), 'utf8')) } catch { /* 没有实测文件 */ }
+  for (const name of listGgufNames()) {
+    const p = join(DIRS.models, name)
+    const probe = probeModel(p)
+    const id = name.replace(/\.gguf$/i, '')
+    const b = benchMap?.[id]?.bench ?? null
+    const ctx = b?.ctx ? Number(b.ctx) : ctxForModel(p)
+    const modelMiB = Math.round(modelTotalMiB(probe, p) - cpuOffloadMiB(probe)) + mmprojMiB(p) + 2000
+    const kvMiB = probe?.kv_per_token ? Math.round(ctx * probe.kv_per_token * kvQuantFactor() / 1048576) : 0
+    // 4.5.22：顺带报出这个模型留在内存的权重（dsh-tasks/排查时能看到内存账单）
+    const cpuMiB = cpuOffloadMiB(probe)
+    out[id] = { ctx, modelMiB, kvMiB, totalMiB: modelMiB + kvMiB, cpuMiB, ...(b ? { bench: b } : {}) }
+  }
+  return out
 }
 
 /** 显存占用预估（4.4）：把「模型 + KV 缓存 + 开销」拆开显示，启动前就知道够不够。
@@ -446,8 +542,8 @@ export function estimateVram() {
   const ctx = resolveCtx()
   const totalVramMiB = getTotalVramMiB()
   const overheadMiB = 2000
-  const modelBytes = existsSync(model) ? statSync(model).size : 0
-  const modelMiB = Math.round(modelBytes / 1048576) + mmprojMiB(model) + overheadMiB
+  const cpuMiB = cpuOffloadMiB(probe)
+  const modelMiB = Math.round(modelTotalMiB(probe, model) - cpuMiB) + mmprojMiB(model) + overheadMiB
   const kvMiB = probe?.kv_per_token
     ? Math.round(ctx * probe.kv_per_token * kvQuantFactor() / 1048576)
     : null
@@ -455,6 +551,7 @@ export function estimateVram() {
   return {
     model,
     modelMiB,
+    cpuOffloadMiB: cpuMiB,
     kvMiB,
     overheadMiB,
     totalMiB,

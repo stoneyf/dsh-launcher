@@ -534,12 +534,15 @@ step('⑭ 4.4 features start')
 
   // (a) kvQuantFactor：各量化的相对 f16 占用系数
   // 先把 config 的 LLM_KV_QUANT 设为各值再读
+  // 4.5.20 起这些值按实测标定，不再按理论位宽（q8_0 实测只省约 32%，f16 探针本身低估约一成半）
   await api('PUT', '/api/config', { LLM_KV_QUANT: '' })
-  ok(core.kvQuantFactor() === 1, 'KV 系数：不压缩 = 1（f16）')
+  ok(core.kvQuantFactor() === 1.15, 'KV 系数：不压缩 = 1.15（f16 含反量化余量）')
   await api('PUT', '/api/config', { LLM_KV_QUANT: 'q8_0' })
-  ok(core.kvQuantFactor() === 0.5, 'KV 系数：q8_0 = 0.5')
+  ok(core.kvQuantFactor() === 0.6, 'KV 系数：q8_0 = 0.6（实测 0.573~0.778）')
   await api('PUT', '/api/config', { LLM_KV_QUANT: 'q4_0' })
-  ok(core.kvQuantFactor() === 0.25, 'KV 系数：q4_0 = 0.25')
+  ok(core.kvQuantFactor() === 0.36, 'KV 系数：q4_0 = 0.36')
+  // 量化系数必须真的随量化变严格变小，否则「省下来的显存白省」的反面会成立
+  ok(core.kvQuantFactor() < 1.15, 'KV 系数：量化档比 f16 小')
 
   // (b) estimateVram：返回完整结构，且数值自洽
   const ve = core.estimateVram()
@@ -549,6 +552,12 @@ step('⑭ 4.4 features start')
   ok(typeof ve.ctx === 'number' && ve.ctx > 0, 'estimateVram 带上下文窗口')
   ok(typeof ve.fits === 'boolean', 'estimateVram 给出 fits 判定')
   ok(typeof ve.model === 'string' && ve.model.length > 0, 'estimateVram 给出目标模型路径')
+  // 4.5.21：逐模型显存预估（dsh-tasks 门禁读它，一个数字只有一处真相）
+  const pmv = core.perModelVram()
+  const ggufN = core.listGgufNames().length
+  ok(typeof pmv === 'object' && Object.keys(pmv).length === ggufN, 'perModelVram 覆盖当前所有 gguf')
+  ok(Object.values(pmv).every(v => v.ctx > 0 && v.totalMiB > 0), 'perModelVram 每项都有 ctx 与 totalMiB')
+  ok(/vram-estimate\.json/.test(readFileSync(join(here, '..', 'server', 'core.mjs'), 'utf8')), 'buildLlmPreset 落盘 vram-estimate.json 给 dsh-tasks')
   // q8_0 下 totalMiB 应明显小于 f16（同 ctx 时 KV 减半）
   await api('PUT', '/api/config', { LLM_KV_QUANT: 'q8_0' })
   const ve8 = core.estimateVram()
@@ -591,22 +600,33 @@ step('⑭ 4.4 features start')
   ok('LLM_KV_QUANT' in core.CONFIG_DEFAULTS && 'LLM_CPU_MOE' in core.CONFIG_DEFAULTS
     && 'LLM_ROUTER' in core.CONFIG_DEFAULTS && 'LLM_ROUTER_MAX' in core.CONFIG_DEFAULTS,
     'CONFIG_DEFAULTS 含 KV/MoE/router 四个新键')
+  ok('LLM_CTX_CAP' in core.CONFIG_DEFAULTS, 'CONFIG_DEFAULTS 含 LLM_CTX_CAP（4.5.22 上下文硬顶）')
 
-  // (h) 前端接线：设置项 + 显存预估行 + router 状态条都必须挂上
+  // (h) 前端接线：5.1.0 起模型级参数（ctx/KV/MoE/额外参数）搬到模型页，
+  //     设置页只留服务级参数（router 等）；模型页要有参数区/测试面板/结果区。
   const htmlSrc = readFileSync(join(here, '..', 'gui', 'index.html'), 'utf8')
   const appSrc = readFileSync(join(here, '..', 'gui', 'app.js'), 'utf8')
-  ok(/name="LLM_KV_QUANT"/.test(htmlSrc) && /name="LLM_CPU_MOE"/.test(htmlSrc)
-    && /name="LLM_ROUTER"/.test(htmlSrc) && /name="LLM_ROUTER_MAX"/.test(htmlSrc),
-    '设置页有 KV/MoE/router 四个新设置项')
-  ok(/id="vram-hint"/.test(htmlSrc) && /id="router-box"/.test(htmlSrc),
-    'index.html 有 #vram-hint 与 #router-box 容器')
-  // 显存预估必须把「其他占用」单列：estimateVram 的 modelMiB 里含 overheadMiB，
-  // 若显示时只写「模型(已减开销) + 上下文」，三项加起来会对不上合计（曾踩）。
-  const vramBlock = appSrc.slice(appSrc.indexOf('#vram-hint'), appSrc.indexOf('#vram-hint') + 1400)
-  ok(/modelMiB - ve\.overheadMiB/.test(vramBlock) && /overheadMiB\)\}GB/.test(vramBlock),
-    '显存预估单列「其他占用」，三项相加 = 合计（不会对不上）')
-  ok(/loadRouterBox/.test(appSrc) && /api\/llm\/router\/(load|unload)/.test(appSrc),
-    'router 状态条能调 load/unload 接口')
+  ok(/name="LLM_ROUTER"/.test(htmlSrc) && /name="LLM_ROUTER_MAX"/.test(htmlSrc),
+    '设置页保留 router 服务级设置项')
+  ok(!/name="LLM_CTX"/.test(htmlSrc) && !/name="LLM_KV_QUANT"/.test(htmlSrc) && !/name="LLM_CPU_MOE"/.test(htmlSrc),
+    '模型级参数已从设置页移除（5.1.0 搬到模型页）')
+  ok(/id="model-params"/.test(htmlSrc) && /id="mp-ctx"/.test(htmlSrc) && /id="mp-kv"/.test(htmlSrc) && /id="mp-moe"/.test(htmlSrc),
+    '模型页有参数区（ctx/KV/MoE）')
+  ok(/id="bench-model"/.test(htmlSrc) && /id="bench-engine"/.test(htmlSrc) && /id="btn-bench-start"/.test(htmlSrc),
+    '模型页有参数测试面板（模型/引擎下拉 + 开始按钮）')
+  // 5.1.1：卡片去掉、下拉置顶、模式改下拉带悬停介绍、额外参数下拉
+  ok(!/id="installed-list"/.test(htmlSrc) && !/id="router-box"/.test(htmlSrc),
+    '模型卡片网格与 router 行已移除（5.1.1 用户要求）')
+  ok(/id="bench-mode"/.test(htmlSrc) && /id="tip-simple"/.test(htmlSrc) && /id="tip-full"/.test(htmlSrc) && /id="tip-expert"/.test(htmlSrc),
+    '测试模式是下拉菜单且带三个方案的悬停介绍')
+  ok(/id="mp-extra-preset"/.test(htmlSrc) && /value="custom"/.test(htmlSrc),
+    '额外参数是下拉（常用项 + 自定义…）')
+  ok(/id="bench-res-model"/.test(htmlSrc), '测试结果标题跟随选中模型')
+  ok(/id="res-gpu-bar"/.test(htmlSrc) && /id="res-mem-bar"/.test(htmlSrc),
+    '模型页有显存/内存占用条')
+  ok(/api\/bench\/start/.test(appSrc) && /api\/bench\/events/.test(appSrc),
+    'GUI 接了 bench 启动接口与 SSE 事件')
+  // 5.1.1：router-box 容器已随模型卡片一起移除（上一行已断言不存在）
 
   // (i) A：声明给 Harness 的上下文必须 = 服务器**实际**用的值，不能是「按配置算出来的值」。
   // 真实事故（2026-10-03）：配置算出 180224、服务器实际 114688，Harness 塞满 11 万 token 后
@@ -675,6 +695,15 @@ step('⑭ 4.4 features start')
   ok(/input: \['text', 'image'\]/.test(coreSrc), 'syncSettings 用 `input` 键声明图像输入能力（llm-pi-ai 只认 input）')
   ok(!/inputModalities:/.test(coreSrc), 'syncSettings 不再写遗留键 inputModalities（会被 llm-pi-ai 忽略）')
 
+  // (j3) 4.5.22：LLM_CTX_CAP 上下文硬顶（用户要求把自动算出的 311296 压到 262144）
+  await api('PUT', '/api/config', { LLM_CTX_CAP: '16384' })
+  ok(core.ctxForModel(gguf1) === 16384, 'ctxForModel 受 LLM_CTX_CAP 硬顶约束')
+  ok(core.resolveCtx() <= 16384, 'resolveCtx 同样受 LLM_CTX_CAP 约束')
+  const presetCap = core.buildLlmPreset()
+  ok(readFileSync(presetCap.file, 'utf8').includes('ctx-size = 16384'), 'preset.ini 写入的是硬顶后的上下文')
+  await api('PUT', '/api/config', { LLM_CTX_CAP: '' })
+  ok(core.ctxForModel(gguf1) > 16384, '清空 LLM_CTX_CAP 后恢复自动（不再被硬顶）')
+
   // 漏 import 的坑（2026-10-03 实测踩到）：main.mjs 的 listModels() 用了 ctxForModel，
   // 但没从 core.mjs 导入 → try/catch 把 ReferenceError 吞掉 → /api/models 的 ctx 全是 null
   // （模型页因此不显示各模型上下文）。静态 + 接口双重断言，避免再犯。
@@ -709,13 +738,11 @@ step('⑭ 4.4 features start')
   ok(/Array\.isArray\(r\.body\.data\)/.test(svcSrc), 'routerModels 兼容 llama.cpp 的 { data: [...] } 格式')
   ok(/m\.status\.value/.test(svcSrc), 'routerModels 读取 status.value（对象而非字符串）')
 
-  // (m) 4.4.4：下载任务独立成区 + 视觉体系 token 化
+  // (m) 5.0.1：模型页的下载任务区已按用户要求移除，只留导航徽标；视觉 token 保留
   const css444 = readFileSync(join(here, '..', 'gui', 'styles.css'), 'utf8')
-  ok(/id="downloads-list"/.test(html433), 'index.html 有独立的下载任务容器 #downloads-list')
-  ok(/id="downloads-section"/.test(html433), 'index.html 有 #downloads-section（无任务时整块隐藏）')
-  ok(/\$\('#downloads-list'\)/.test(app433), '下载条挂在 #downloads-list（不再挂在模型广场搜索结果里）')
-  ok(!/\$\('#hub-files-list'\)\s*\n\s*let bar = downloadBars/.test(app433), '下载条不再用搜索结果容器')
-  ok(/loadDownloadBars\(\)\s*\/\/ 进模型页/.test(app433) || /loadDownloadBars\(\)/.test(app433), 'goPage(models) 会恢复下载条')
+  ok(!/id="downloads-list"/.test(html433) && !/id="downloads-section"/.test(html433), '模型页不再有下载任务容器（5.0.1 移除）')
+  ok(/id="nav-dl-badge"/.test(html433), '导航仍有下载徽标 #nav-dl-badge')
+  ok(/loadDownloadBars\(\)/.test(app433), '启动时仍会恢复下载任务状态（徽标计数用）')
   ok(/--radius-lg:/.test(css444) && /--fs-md:/.test(css444) && /--mono:/.test(css444), '样式表有统一设计 token（圆角/字号/等宽）')
   ok(/--danger: var\(--red\)/.test(css444) && /--warn: var\(--yellow\)/.test(css444), '--danger/--warn 已正式定义（不再靠 fallback）')
   ok(!/\.chat-bubble/.test(css444), '已删除作废的模型测试页样式')
@@ -737,7 +764,7 @@ step('⑭ 4.4 features start')
     '恢复的任务保留 url 与已下载字节数（续传要用）')
   ok(!dlMod.taskList().some(t => t.id === 'dl-8'), '已完成任务不进入恢复列表')
   ok(/restoreTasks\(\)/.test(mainSrc), 'main.mjs 启动时调用 restoreTasks')
-  ok(/state === 'paused'/.test(app433), '前端有「已暂停」状态与续传按钮')
+  ok(/state: 'paused'/.test(readFileSync(join(here, '..', 'server', 'downloads.mjs'), 'utf8')), '后端恢复任务时置为 paused（可续传）')
   ok(/function emit\(t\)/.test(readFileSync(join(here, '..', 'server', 'downloads.mjs'), 'utf8')), 'downloads.mjs 非 running 状态统一落盘')
   try { rmSync(dlStore, { force: true }) } catch { /* 忽略 */ }
 
@@ -751,7 +778,7 @@ step('⑭ 4.4 features start')
 
   // (p) 4.4.7：KV 预算要同时受「固定余量」和「显卡占用上限」约束（防 97.9% 那种贴顶占用）
   // 2026-11-01 用户拍板把上限从 95% 降到 90%（35B 在 95% 时整卡只剩 507MiB），断言跟着改。
-  ok(/const VRAM_USAGE_RATIO = 0\.90/.test(coreSrc), '定义显存占用上限 90%')
+  ok(/const VRAM_USAGE_RATIO = 0\.92/.test(coreSrc), '定义显存占用上限 92%')
   ok(/function kvBudgetFor\(/.test(coreSrc), 'KV 预算抽成单一真相源 kvBudgetFor()')
   ok(/Math\.min\(byMargin, byRatio\)/.test(coreSrc), 'KV 预算取「固定余量」与「95% 上限」中的更小者')
   const budgetCalls = (coreSrc.match(/kvBudgetFor\(totalVram, modelVramMiB\)/g) || []).length

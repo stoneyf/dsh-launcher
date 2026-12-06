@@ -18,7 +18,7 @@ import {
 } from 'node:fs'
 import { extname, join, basename, resolve, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { spawn } from 'node:child_process'
+import { spawn, execFileSync } from 'node:child_process'
 import {
   DIRS, ROOT, readConfig, writeConfig, ensureDirs, logPath, modelPath, syncSettings, tcpPortBusy,
   waitPortFree, sleep, LAUNCHER_VERSION, resolveCtx, resolveMaxTokens, probeModel, setAutoStart, isAutoStart,
@@ -27,10 +27,10 @@ import {
 } from './core.mjs'
 import * as services from './services.mjs'
 import * as gpu from './gpu.mjs'
-import * as hub from './hub.mjs'
 import * as chat from './chat.mjs'
 import * as downloads from './downloads.mjs'
 import * as versions from './versions.mjs'
+import * as bench from './bench.mjs'
 import * as launcherUpdate from './launcher-update.mjs'
 import * as sessions from './sessions.mjs'
 import { enablePlugins, runChecks } from './preflight.mjs'
@@ -106,6 +106,9 @@ function listModels() {
   // 会让用户以为正在跑那个模型（实测配置写 27B-Q4、实际跑的是 35B-A3B）—— router 模式下不再标 active。
   const routerMode = isRouterMode()
   const active = routerMode ? null : basename(modelPath()).toLowerCase()
+  // 5.1.0：实测记录（vram-estimate.json 的 bench 字段）优先于公式 ctx
+  let benchMap = null
+  try { benchMap = JSON.parse(readFileSync(join(DIRS.models, 'vram-estimate.json'), 'utf8')) } catch { /* 无实测 */ }
   let items = []
   try {
     items = readdirSync(DIRS.models)
@@ -115,7 +118,8 @@ function listModels() {
         try { size = statSync(join(DIRS.models, name)).size } catch { /* 忽略 */ }
         let ctx = null
         try { ctx = ctxForModel(join(DIRS.models, name)) } catch { /* 忽略 */ }
-        return { name, size, active: active !== null && name.toLowerCase() === active, ctx }
+        const bench = benchMap?.[name.replace(/\.gguf$/i, '')]?.bench ?? null
+        return { name, size, active: active !== null && name.toLowerCase() === active, ctx: bench?.ctx ?? ctx, ctxSource: bench ? 'bench' : 'formula', bench }
       })
       .sort((a, b) => a.name.localeCompare(b.name))
   } catch { /* 目录不存在 */ }
@@ -202,10 +206,26 @@ route('GET', /^\/api\/status$/, async (req, res) => {
   const vramEstimate = estimateVram()
   // 4.4：router 模式下各模型状态（unloaded/loading/loaded）；非 router 模式为 null
   const routerModels = await services.routerModels()
+  // 5.1.0：内存概况（模型页占用条用；CIM 取值与系统语言无关）
+  let memory = null
+  try {
+    const os = await import('node:os')
+    const out = execFileSync('powershell.exe', ['-NoProfile', '-Command',
+      "Get-CimInstance Win32_PerfFormattedData_PerfOS_Memory | ForEach-Object { \"$($_.AvailableMBytes),$($_.CommittedBytes)\" }"],
+      { encoding: 'utf8', timeout: 8000, windowsHide: true }).trim()
+    const [avail, committedBytes] = out.split(',').map(Number)
+    memory = {
+      totalMiB: Math.round(os.totalmem() / 1048576),
+      availableMiB: Number.isFinite(avail) ? avail : null,
+      // CommittedBytes 是字节，转 MiB（实测 46334488576 B ≈ 44.2GB 提交内存）
+      committedMiB: Number.isFinite(committedBytes) ? Math.round(committedBytes / 1048576) : null,
+    }
+  } catch { /* 取不到就不显示 */ }
   sendJson(res, 200, {
     services: { llm: await services.llmStatus(), dsh: services.dshStatus() },
     restarting: services.restartStates(),
     gpu: await gpu.gpuInfo(),
+    memory,
     config: cfg,
     llm: llmResolved,
     vramEstimate,
@@ -381,25 +401,40 @@ route('POST', /^\/api\/llm\/router\/unload$/, async (req, res) => {
   } catch (error) { sendError(res, 502, error.message) }
 })
 
-route('GET', /^\/api\/hub\/search$/, async (req, res) => {
-  try {
-    const query = new URL(req.url, 'http://127.0.0.1').searchParams
-    sendJson(res, 200, await hub.hubSearch(query.get('q') ?? '', Number(query.get('page')) || 0))
-  } catch (error) { sendError(res, error.status ?? 502, error.message) }
-})
+// 5.0：模型广场接口（/api/hub/search、/api/hub/files、/api/hub/info）已随功能移除。
+// 下载接口保留（断点续传仍可用）；HUB_MIRROR 配置保留——downloads.mjs 仍用它改写 huggingface.co 直链。
 
-// 文件列表 + 按本机硬件的下载建议（recommend）
-route('GET', /^\/api\/hub\/files\/([^/]+)$/, async (req, res, m) => {
-  try {
-    const files = await hub.hubFiles(decodeURIComponent(m[1]))
-    const recommend = await hub.hubRecommend(files).catch(() => null)
-    sendJson(res, 200, { files, recommend })
-  } catch (error) { sendError(res, error.status ?? 502, error.message) }
+// ---------- 5.1.0 模型参数测试（bench） ----------
+route('GET', /^\/api\/bench\/engines$/, (req, res) => sendJson(res, 200, bench.engineList()))
+route('GET', /^\/api\/bench\/support$/, (req, res) => sendJson(res, 200, bench.supportMatrix()))
+route('GET', /^\/api\/bench\/state$/, (req, res) => sendJson(res, 200, bench.benchState()))
+route('GET', /^\/api\/bench\/history$/, (req, res) => {
+  const q = new URL(req.url, 'http://127.0.0.1').searchParams
+  sendJson(res, 200, bench.benchHistory(q.get('model') ?? ''))
 })
-
-// 仓库介绍：README 简介 + license
-route('GET', /^\/api\/hub\/info\/([^/]+)$/, async (req, res, m) => {
-  try { sendJson(res, 200, await hub.hubInfo(decodeURIComponent(m[1]))) } catch (error) { sendError(res, error.status ?? 502, error.message) }
+route('GET', /^\/api\/bench\/tested$/, (req, res) => sendJson(res, 200, bench.testedModels()))
+route('POST', /^\/api\/bench\/start$/, async (req, res) => {
+  try {
+    const body = await readBody(req)
+    sendJson(res, 202, await bench.startBench(body))
+  } catch (error) { sendError(res, 400, error.message) }
+})
+route('POST', /^\/api\/bench\/stop$/, (req, res) => { bench.requestStop(); sendJson(res, 200, { stopping: true }) })
+route('GET', /^\/api\/bench\/presets$/, (req, res) => sendJson(res, 200, bench.listPresets()))
+route('POST', /^\/api\/bench\/presets$/, async (req, res) => {
+  try {
+    const body = await readBody(req)
+    sendJson(res, 200, bench.savePreset(body))
+  } catch (error) { sendError(res, 400, error.message) }
+})
+route('DELETE', /^\/api\/bench\/presets\/([^/]+)$/, (req, res, m) => {
+  sendJson(res, 200, bench.deletePreset(decodeURIComponent(m[1])))
+})
+route('GET', /^\/api\/bench\/events$/, (req, res) => {
+  const stream = sse(res)
+  const onEvent = evt => stream.send('event', evt)
+  bench.benchEvents.on('event', onEvent)
+  res.on('close', () => bench.benchEvents.off('event', onEvent))
 })
 
 route('GET', /^\/api\/downloads$/, (req, res) => sendJson(res, 200, downloads.taskList()))

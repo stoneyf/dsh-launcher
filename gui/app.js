@@ -1,5 +1,5 @@
-/* DSH 启动器 V4 前端应用（无构建、零依赖） */
-/* V4：托盘/自启/版本切换/对话管理/更新提示/模型下载删除 */
+/* DSH 启动器 V5 前端应用（无构建、零依赖） */
+/* V5：移除模型广场（搜索/浏览 HuggingFace）；下载任务独立常显；UI 视觉翻新 */
 'use strict'
 
 const token = new URLSearchParams(location.search).get('token') ?? ''
@@ -19,13 +19,7 @@ let componentVersions = {}     // key(harness|llama|node) -> {current, options, 
 let launcherVersionsData = null // { current, installed, github, githubError }
 let launcherInfoCache = null   // GET /api/launcher/info 的缓存（用于更新提示横幅）
 
-// ---------- 模型广场状态 ----------
-let hubResults = []      // 当前查询的累积结果
-let hubPage = 0          // 已加载到的页码
-let hubHasMore = true
-let hubEverSearched = false
-let hubRepoFiles = []    // 当前仓库的文件列表
-let hubRepo = ''         // 当前查看的仓库 id
+// 5.0：模型广场（hub 搜索/浏览/下载面板）已整体移除；下载任务区独立常显。
 
 // ---------- 主题 ----------
 function applyTheme(theme) {
@@ -80,6 +74,9 @@ function notice(text, isError = false) {
   box.classList.remove('hidden', 'error')
   if (isError) box.classList.add('error')
   if (text) box.classList.remove('hidden')
+  // 5.0：提示自动收起（成功类 6s、错误 12s），不再永久挂在页顶
+  clearTimeout(notice._timer)
+  notice._timer = setTimeout(hideNotice, isError ? 12000 : 6000)
 }
 
 /** 收起顶部提示横幅（4.2：重启等长流程结束后必须能收掉，否则像卡住）。 */
@@ -140,6 +137,7 @@ async function refreshStatus() {
   try {
     renderHome()
     renderMaintain()
+    renderResBars()
     if (!status.services.llm.running && !status.services.dsh.running) {
       $('#mini-status').textContent = '服务未运行'
     } else {
@@ -217,7 +215,7 @@ function renderHome() {
   const servicesOff = !status.services.llm.running && !status.services.dsh.running
   if (installedCount === 0 || servicesOff) {
     const steps = []
-    if (installedCount === 0) steps.push('① 到「模型」页下载或导入本地模型')
+    if (installedCount === 0) steps.push('① 到「模型」页导入本地模型')
     if (servicesOff) steps.push('② 点击下方「一键启动」')
     onboard.querySelector('.onboard-steps').textContent = steps.join('　')
     onboard.classList.remove('hidden')
@@ -230,9 +228,12 @@ function goPage(name) {
   document.querySelectorAll('.nav-item').forEach(n => n.classList.toggle('active', n.dataset.page === name))
   document.querySelectorAll('.page').forEach(p => p.classList.toggle('active', p.id === `page-${name}`))
   if (name === 'models') {
-    loadInstalled()
-    loadDownloadBars()   // 进模型页就恢复进行中的下载条（独立成区，不受搜索影响）
-    if (!hubEverSearched) hubSearch()
+    loadDownloadBars()   // 进模型页就恢复进行中的下载条
+    renderResBars()
+    loadBenchData()      // 引擎/模型下拉在这里面统一渲染
+    loadInstalled()      // 刷新模型列表 → 下拉
+    loadBenchResults(paramsModel ? paramsModel.replace(/\.gguf$/i, '') : '')
+    bindBenchEvents()
   }
   if (name === 'settings') loadSettings()
 }
@@ -314,146 +315,20 @@ async function restartService(svc) {
 // 不用重启 llama-server。这里把每个模型当前的 loaded/loading/unloaded 状态列出来，
 // 点击「加载」/「卸载」即代理到 llama-server 的 /models/load|unload（异步，需轮询）。
 async function loadRouterBox() {
-  const box = $('#router-box')
-  if (!box) return
-  // 【2026-10-19 合并】用户指出模型页同一批模型出现了两次：上面这块 router 行（加载/卸载）
-  // 和下面的「已安装模型」卡片（大小/ctx/删除）其实是一批东西。
-  // 现在加载状态与「加载/卸载」按钮**合并进卡片里**渲染，这块只负责藏起来。
-  box.classList.add('hidden')
-  box.innerHTML = ''
+  // 5.1.1：router 状态条与模型卡片都已按用户要求移除（加载状态看首页/占用条注释即可）
   return
-  const routerOn = status?.config?.LLM_ROUTER === '1'
-  const llmRunning = status?.services?.llm?.running
-  if (!routerOn) { box.classList.add('hidden'); return }
-  box.classList.remove('hidden')
-  const models = status?.routerModels
-  if (!llmRunning) {
-    box.innerHTML = '<div class="router-row">router 模式已开启，但本地大模型未运行（启动后此处显示各模型加载状态）。</div>'
-    return
-  }
-  if (!models || models.length === 0) {
-    box.innerHTML = '<div class="router-row">router 已开启，但还没读到模型列表（llama-server 可能仍在启动）。</div>'
-    return
-  }
-  box.innerHTML = '<div class="router-row" style="color:var(--text)">router 多模型模式 —— 点「加载/卸载」即时切换（不用重启服务）：</div>'
-  for (const m of models) {
-    const row = document.createElement('div')
-    row.className = 'router-row'
-    const state = m.status === 'loaded' ? 'loaded' : (m.status === 'loading' ? 'loading' : 'unloaded')
-    const stateText = { loaded: '已加载', loading: '加载中…', unloaded: '未加载' }[state]
-    const act = state === 'unloaded' ? 'load' : (state === 'loaded' ? 'unload' : null)
-    row.innerHTML = `
-      <span class="router-state ${state}">${stateText}</span>
-      <span class="router-id">${esc(m.id)}</span>
-      ${act ? `<button class="btn btn-sm" data-act="${act}" data-id="${esc(m.id)}">${act === 'load' ? '加载' : '卸载'}</button>` : ''}`
-    if (act) {
-      row.querySelector('button').addEventListener('click', async e => {
-        const btn = e.target
-        btn.disabled = true
-        try {
-          const path = act === 'load' ? '/api/llm/router/load' : '/api/llm/router/unload'
-          await api('POST', path, { model: m.id })
-          // 异步：llama-server 立即返回，轮询状态直到 loaded/unloaded
-          for (let i = 0; i < 30; i++) {
-            await new Promise(r => setTimeout(r, 1000))
-            await refreshStatus()
-            const now = (status?.routerModels ?? []).find(x => x.id === m.id)
-            const done = (act === 'load' && now?.status === 'loaded') || (act === 'unload' && now?.status === 'unloaded')
-            if (done) break
-          }
-        } catch (err) {
-          notice(`router 操作失败：${err.message}`, true)
-        } finally {
-          await loadRouterBox()
-        }
-      })
-    }
-    box.appendChild(row)
-  }
 }
 
 async function loadInstalled() {
+  // 5.1.1：模型卡片网格已按用户要求去掉——模型统一在顶部「模型」下拉里选，
+  // 这里只负责把模型列表喂给下拉、刷新参数区与测试结果。
   try {
     const models = await api('GET', '/api/models')
-    // 【2026-10-19】router 模式下 LLM_MODEL 不再决定加载哪个模型（启动参数没 --model，
-    // 由 dsh 会话 / Auto 按需 autoload）。原来按文件名比对 LLM_MODEL 打「当前配置」标签会误导
-    // （实测：配置写 27B-Q4、实际跑的是 35B-A3B）。这里前端直接判掉，router 模式不显示该标签。
-    //
-    // 注意：status 可能还没拉回来（进模型页时 refreshStatus 未必已完成），
-    // 那就先自己取一次 —— 否则 routerMode 判成 false，标签又会冒出来。
-    if (!status || !Array.isArray(status.routerModels)) {
-      try { status = await api('GET', '/api/status') } catch { /* 取不到就按非 router 处理 */ }
-    }
-    const routerMode = Array.isArray(status?.routerModels) && status.routerModels.length > 0
-    const box = $('#installed-list')
-    if (models.length === 0) {
-      box.innerHTML = '<div class="notice">还没有安装模型，去模型广场下载或导入本地 GGUF。</div>'
-      return
-    }
-    box.innerHTML = ''
-    // router 模式下每个模型带「加载/卸载」，所以先把 router 状态按模型名索引起来
-    // （router 的 id 不带 .gguf 后缀，磁盘文件名带，比较时要去掉）。
-    const routerById = new Map()
-    for (const r of (status?.routerModels ?? [])) routerById.set(String(r.id).toLowerCase(), r)
-    for (const m of models) {
-      const card = document.createElement('div')
-      card.className = `model-card${m.active && !routerMode ? ' active' : ''}`
-      const quant = quantOf(m.name)
-      const base = ggufBase(m.name)
-      const rt = routerById.get(base.toLowerCase())
-      const st = rt ? (rt.status === 'loaded' ? 'loaded' : (rt.status === 'loading' ? 'loading' : 'unloaded')) : null
-      const stText = { loaded: '已加载', loading: '加载中…', unloaded: '未加载' }[st] || ''
-      const canToggle = st === 'loaded' || st === 'unloaded'
-      card.innerHTML = `
-        <div class="model-name" title="${esc(m.name)}">${esc(base)}</div>
-        <div class="model-meta">
-          ${quant ? `<span class="quant-tag">${esc(quant)}</span>` : ''}
-          <span>${fmtBytes(m.size)}</span>
-          ${m.ctx ? `<span class="ctx-tag">ctx ${m.ctx.toLocaleString()}</span>` : ''}
-          ${m.active && !routerMode ? '<span class="active-tag">当前配置</span>' : ''}
-          ${stText ? `<span class="router-state ${st}">${stText}</span>` : ''}
-        </div>
-        <div class="model-actions">
-          ${canToggle ? `<button class="btn btn-sm" data-act="${st === 'unloaded' ? 'load' : 'unload'}" data-id="${esc(base)}">${st === 'unloaded' ? '加载' : '卸载'}</button>` : ''}
-          <button class="btn btn-sm btn-danger-ghost" data-act="delete" data-name="${esc(m.name)}">删除</button>
-        </div>`
-      card.addEventListener('click', async e => {
-        const btn = e.target.closest('button')
-        if (!btn) return
-        const name = btn.dataset.name
-        const act = btn.dataset.act
-        try {
-          if (act === 'delete') {
-            if (!confirm(`确认删除模型 ${name}？（不可恢复）`)) return
-            await api('DELETE', `/api/models/${encodeURIComponent(name)}`)
-            await refreshStatus()
-            await loadInstalled()
-            return
-          }
-          if (act === 'load' || act === 'unload') {
-            btn.disabled = true
-            const id = btn.dataset.id
-            await api('POST', act === 'load' ? '/api/llm/router/load' : '/api/llm/router/unload', { model: id })
-            // 异步：llama-server 立即返回，轮询状态直到 loaded/unloaded
-            for (let i = 0; i < 30; i++) {
-              await new Promise(r => setTimeout(r, 1000))
-              await refreshStatus()
-              const now = (status?.routerModels ?? []).find(x => x.id === id)
-              const done = (act === 'load' && now?.status === 'loaded') || (act === 'unload' && now?.status === 'unloaded')
-              if (done) break
-            }
-            await loadInstalled()
-          }
-        } catch (error) {
-          notice(`操作失败：${error.message}`, true)
-        }
-      })
-      box.appendChild(card)
-    }
+    if (status) status.models = models
+    renderModelSelect()
   } catch (error) {
-    $('#installed-list').innerHTML = `<div class="notice error">${esc(error.message)}</div>`
+    console.error('模型列表加载失败', error)
   }
-  await loadRouterBox()
 }
 
 function renderPresets() {
@@ -463,96 +338,409 @@ function renderPresets() {
   return
 }
 
+// ---------- 5.1.0 资源占用条（显存/内存，模型页顶部） ----------
+function renderResBars() {
+  const gpu = status?.gpu
+  const mem = status?.memory
+  const loadedRouter = (status?.routerModels ?? []).filter(r => r.status === 'loaded').map(r => r.id)
+  const gpuEl = $('#res-gpu-bar')
+  if (gpuEl) {
+    if (gpu?.available) {
+      const used = gpu.totalMiB - gpu.freeMiB
+      gpuEl.style.width = `${Math.min(100, used / gpu.totalMiB * 100)}%`
+      $('#res-gpu-name').textContent = `显存 · ${gpu.name}`
+      $('#res-gpu-note').textContent = loadedRouter.length ? `${loadedRouter.join(' + ')} 已加载` : ''
+      $('#res-gpu-used').textContent = `${(used / 1024).toFixed(1)} GB`
+      $('#res-gpu-free').textContent = `${(gpu.freeMiB / 1024).toFixed(1)} GB`
+      $('#res-gpu-total').textContent = `${(gpu.totalMiB / 1024).toFixed(1)} GB`
+    } else {
+      gpuEl.style.width = '0%'
+      $('#res-gpu-name').textContent = '显存'
+      $('#res-gpu-note').textContent = '未检测到 NVIDIA 显卡'
+    }
+  }
+  const memEl = $('#res-mem-bar')
+  if (memEl) {
+    if (mem?.totalMiB) {
+      const used = mem.totalMiB - (mem.availableMiB ?? 0)
+      memEl.style.width = `${Math.min(100, used / mem.totalMiB * 100)}%`
+      $('#res-mem-used').textContent = `${(used / 1024).toFixed(1)} GB`
+      $('#res-mem-avail').textContent = mem.availableMiB != null ? `${(mem.availableMiB / 1024).toFixed(1)} GB` : '—'
+      $('#res-mem-total').textContent = `${(mem.totalMiB / 1024).toFixed(1)} GB`
+    }
+  }
+}
+
+// ---------- 5.1.1 模型下拉（卡片已去掉，选模型只看这里） ----------
+let paramsModel = null   // 当前选中模型的 gguf 文件名
+
+function renderModelSelect() {
+  const sel = $('#bench-model')
+  if (!sel) return
+  const models = status?.models ?? []
+  const prev = paramsModel ?? sel.value
+  const testedIds = new Set(benchTestedCache.map(t => t.model))
+  sel.innerHTML = models.length
+    ? models.map(m => {
+        const id = m.name.replace(/\.gguf$/i, '')
+        const t = benchTestedCache.find(x => x.model === id)
+        const tag = t?.bestDecodeTps ? `已测 ${t.bestDecodeTps} t/s` : '未测试'
+        return `<option value="${esc(m.name)}">${esc(ggufBase(m.name))} · ${tag}</option>`
+      }).join('')
+    : '<option value="">（models 目录为空，请先导入 GGUF）</option>'
+  // 保持上次选择；否则默认第一个
+  if (prev && [...sel.options].some(o => o.value === prev)) sel.value = prev
+  paramsModel = sel.value || null
+  syncModelSelection()
+}
+
+/** 顶部模型下拉变化 → 参数区 + 测试结果 + bench 支持矩阵联动 */
+function syncModelSelection() {
+  const name = $('#bench-model')?.value ?? null
+  paramsModel = name
+  renderModelParams()
+  loadBenchResults(name ? name.replace(/\.gguf$/i, '') : '')
+  const note = $('#bench-res-model')
+  if (note) note.textContent = name ? `· ${ggufBase(name)}` : ''
+  const target = $('#bench-target-note')
+  if (target) {
+    const eng = benchEngines.find(e => e.id === ($('#bench-engine')?.value ?? 'llamacpp'))
+    target.textContent = name && eng ? `按 ${eng.label} + ${ggufBase(name)} 执行` : '按上方选定的引擎 + 模型执行'
+  }
+}
+
+function renderModelParams() {
+  const box = $('#model-params')
+  if (!box) return
+  const models = status?.models ?? []
+  const m = models.find(x => x.name === paramsModel) ?? models[0]
+  if (!m) { box.classList.add('hidden'); return }
+  box.classList.remove('hidden')
+  const base = ggufBase(m.name)
+  $('#mp-title').textContent = `${base} 参数`
+  // ctx 下拉：优先用该模型的历史实测档位（最近一次测试的所有组合），没有就放公式值
+  const id = m.name.replace(/\.gguf$/i, '')
+  const hist = benchHistoryCache.find(h => h.model === id)
+  const ctxOptions = []
+  const seen = new Set()
+  if (hist) {
+    for (const c of hist.combos) {
+      const v = Number(c.params?.ctx) || 0
+      if (v > 0 && !seen.has(v)) {
+        seen.add(v)
+        ctxOptions.push({ ctx: v, decodeTps: c.decodeTpsAvg, vramPct: c.vramPct, best: c.label === hist.recommend?.label })
+      }
+    }
+  }
+  if (!ctxOptions.length && m.ctx) ctxOptions.push({ ctx: m.ctx, decodeTps: null, vramPct: null, best: false })
+  ctxOptions.sort((a, b) => b.ctx - a.ctx)
+  const ctxSel = $('#mp-ctx')
+  ctxSel.innerHTML = ctxOptions.map(o => {
+    const tag = o.decodeTps ? ` · 实测 ${o.decodeTps} t/s${o.vramPct ? ` · 显存 ${(o.vramPct * 100).toFixed(0)}%` : ''}` : '（公式估算，未实测）'
+    return `<option value="${o.ctx}">${o.ctx.toLocaleString()}${tag}${o.best ? '（推荐）' : ''}</option>`
+  }).join('') || '<option value="">—</option>'
+  // 当前配置值回填（LLM_CTX_CAP 就是上下文硬顶）
+  const cfg = status?.config ?? {}
+  const curCtx = String(cfg.LLM_CTX_CAP ?? '').trim()
+  if (curCtx && [...ctxSel.options].some(o => o.value === curCtx)) ctxSel.value = curCtx
+  else if (ctxOptions.length) ctxSel.value = String(ctxOptions[0].ctx)
+  // 「实测」小胶囊：当前选中档位是实测的就显示
+  const pill = $('#mp-ctx-pill')
+  const selOpt = ctxOptions.find(o => String(o.ctx) === ctxSel.value)
+  if (pill) {
+    if (selOpt?.decodeTps) {
+      pill.textContent = `实测 ${selOpt.ctx.toLocaleString()} · ${selOpt.decodeTps} t/s`
+      pill.style.display = ''
+    } else pill.style.display = 'none'
+  }
+  $('#mp-ctx-hint').textContent = hist
+    ? '来自「参数测试」的实测记录；推荐项已标出'
+    : '该模型还没有实测记录，下面是公式估算值——跑一次「参数测试」后这里会变成实测档位'
+  $('#mp-kv').value = String(cfg.LLM_KV_QUANT ?? '')
+  $('#mp-moe').value = String(cfg.LLM_CPU_MOE ?? '')
+  // 额外参数：常用下拉 + 自定义
+  const extra = String(cfg.LLM_EXTRA_ARGS ?? '').trim()
+  const presetSel = $('#mp-extra-preset')
+  const customInput = $('#mp-extra')
+  const known = [...presetSel.options].map(o => o.value)
+  if (extra && !known.includes(extra)) {
+    presetSel.value = 'custom'; customInput.style.display = ''; customInput.value = extra
+  } else {
+    presetSel.value = extra || ''; customInput.style.display = extra ? '' : 'none'; customInput.value = extra
+  }
+  $('#mp-msg').textContent = ''
+}
+
+/** 读额外参数：下拉选常用项直接用它；选「自定义…」用输入框 */
+function readExtraArgs() {
+  const preset = $('#mp-extra-preset')?.value ?? ''
+  if (preset === 'custom') return ($('#mp-extra')?.value ?? '').trim()
+  return preset
+}
+
+async function applyModelParams() {
+  const ctx = Number($('#mp-ctx').value) || 0
+  const body = {
+    LLM_CTX_CAP: ctx > 0 ? String(ctx) : '',
+    LLM_KV_QUANT: $('#mp-kv').value,
+    LLM_CPU_MOE: $('#mp-moe').value,
+    LLM_EXTRA_ARGS: readExtraArgs(),
+  }
+  const msg = $('#mp-msg')
+  try {
+    msg.textContent = '保存中……'; msg.className = 'msg'
+    await api('PUT', '/api/config', body)
+    await refreshStatus()
+    msg.textContent = '已保存，正在重启本地模型……'; msg.className = 'msg'
+    try {
+      await api('POST', '/api/services/llm/restart')
+      msg.textContent = '已应用 ✓'; msg.className = 'msg ok'
+    } catch (e) {
+      msg.textContent = `配置已保存，但重启失败：${e.message}`; msg.className = 'msg err'
+    }
+  } catch (e) {
+    msg.textContent = `保存失败：${e.message}`; msg.className = 'msg err'
+  }
+}
+
+// ---------- 5.1.0 参数测试（bench） ----------
+let benchEngines = []
+let benchSupport = []
+let benchTestedCache = []
+let benchHistoryCache = []
+let benchMode = 'simple'
+let benchEventsBound = false
+
+async function loadBenchData() {
+  try {
+    const [engines, support, tested] = await Promise.all([
+      api('GET', '/api/bench/engines'),
+      api('GET', '/api/bench/support'),
+      api('GET', '/api/bench/tested'),
+    ])
+    benchEngines = engines ?? []
+    benchSupport = support ?? []
+    benchTestedCache = tested ?? []
+    renderBenchControls()
+  } catch { /* 后端没起全就跳过 */ }
+}
+
+function renderBenchControls() {
+  // 引擎下拉：未安装置灰
+  const esel = $('#bench-engine')
+  if (esel) {
+    const cur = esel.value || 'llamacpp'
+    esel.innerHTML = benchEngines.map(e =>
+      `<option value="${esc(e.id)}"${e.installed ? '' : ' disabled'}${e.id === cur ? ' selected' : ''}>${esc(e.label)}（${e.installed ? '已安装' : '未安装'}）</option>`
+    ).join('')
+  }
+  // 模型下拉由 renderModelSelect() 统一渲染（5.1.1 起顶部下拉就是唯一入口），
+  // 引擎切换只更新「是否支持」标注与禁用态。
+  renderModelSelect()
+  // 测试模式说明（tooltip 由 CSS hover 控制，这里只管专家面板展开）
+  onBenchModeChange()
+  syncModelSelection()
+}
+
+function onBenchModeChange() {
+  const sel = $('#bench-mode')
+  benchMode = sel?.value ?? 'simple'
+  $('#bench-desc-simple')?.classList.toggle('hidden', benchMode !== 'simple')
+  $('#bench-desc-full')?.classList.toggle('hidden', benchMode !== 'full')
+  $('#bench-expert')?.classList.toggle('hidden', benchMode !== 'expert')
+  if (benchMode === 'expert') updateExpertSummary()
+}
+
+function benchExpertPayload() {
+  const pick = (id, val) => $(id)?.checked ? val : null
+  const loadModes = [pick('#be-lm-none', 'none'), pick('#be-lm-default', '')].filter(v => v !== null)
+  const kvQuants = [pick('#be-kv-q8', 'q8_0'), pick('#be-kv-q5', 'q5_0'), pick('#be-kv-f16', 'f16')].filter(v => v !== null)
+  const cpuMoes = [pick('#be-cm-0', ''), pick('#be-cm-2', '2'), pick('#be-cm-4', '4'), pick('#be-cm-6', '6')].filter(v => v !== null)
+  return {
+    loadModes, kvQuants, cpuMoes,
+    ctx: Number($('#be-ctx')?.value) || 0,
+    extraArgs: $('#be-extra')?.value.trim() ?? '',
+  }
+}
+
+function updateExpertSummary() {
+  const el = $('#be-summary')
+  if (!el) return
+  const p = benchExpertPayload()
+  const n = Math.max(1, p.loadModes.length) * Math.max(1, p.kvQuants.length) * Math.max(1, p.cpuMoes.length)
+  const mins = Math.ceil(n * 2)
+  el.textContent = `将测试 ${n} 个组合，预计约 ${mins} 分钟`
+}
+
+async function startBenchTest() {
+  const model = $('#bench-model')?.value
+  const engine = $('#bench-engine')?.value ?? 'llamacpp'
+  if (!model) { notice('请先选一个模型', true); return }
+  const payload = { model, engine, mode: benchMode }
+  if (benchMode === 'expert') payload.expert = benchExpertPayload()
+  try {
+    await api('POST', '/api/bench/start', payload)
+    $('#bench-progress').classList.remove('hidden')
+    $('#btn-bench-stop').classList.remove('hidden')
+    $('#btn-bench-start').disabled = true
+    $('#bench-progress-label').textContent = '准备中……'
+  } catch (e) {
+    notice(`测试启动失败：${e.message}`, true)
+  }
+}
+
+function bindBenchEvents() {
+  if (benchEventsBound) return
+  benchEventsBound = true
+  const es = new EventSource(`/api/bench/events?token=${encodeURIComponent(token)}`)
+  es.addEventListener('event', e => {
+    let evt
+    try { evt = JSON.parse(e.data) } catch { return }
+    const label = $('#bench-progress-label')
+    const tps = $('#bench-progress-tps')
+    const bar = $('#bench-progress-bar')
+    if (evt.type === 'started') {
+      label.textContent = `测试 ${evt.total} 组参数……`
+    } else if (evt.type === 'phase') {
+      if (evt.phase === 'stopping-llm') label.textContent = '正在停止本地模型、清理显存……'
+      if (evt.phase === 'testing') label.textContent = '开始逐组测试……'
+      if (evt.phase === 'restoring-llm') label.textContent = '测试完成，正在恢复本地模型……'
+    } else if (evt.type === 'combo') {
+      label.textContent = `第 ${evt.index}/${evt.total} 组 · ${evt.combo}`
+      if (bar) bar.style.width = `${Math.round(evt.index / evt.total * 100)}%`
+    } else if (evt.type === 'progress') {
+      if (evt.decodeTps && tps) tps.textContent = `解码 ${evt.decodeTps} t/s`
+    } else if (evt.type === 'result') {
+      if (tps) tps.textContent = `解码 ${evt.decodeTps ?? '—'} t/s`
+    } else if (evt.type === 'combo-error') {
+      notice(`组「${evt.combo}」测试失败：${evt.error}`, true)
+    } else if (evt.type === 'done') {
+      $('#bench-progress').classList.add('hidden')
+      $('#btn-bench-stop').classList.add('hidden')
+      $('#btn-bench-start').disabled = false
+      notice(`测试完成：${evt.results} 组结果已保存${evt.recommend ? `，推荐「${evt.recommend.label}」` : ''}`)
+      loadBenchData()
+      refreshStatus()
+    } else if (evt.type === 'error') {
+      $('#bench-progress').classList.add('hidden')
+      $('#btn-bench-stop').classList.add('hidden')
+      $('#btn-bench-start').disabled = false
+      notice(`测试出错：${evt.error}`, true)
+    } else if (evt.type === 'stopped') {
+      $('#bench-progress').classList.add('hidden')
+      $('#btn-bench-stop').classList.add('hidden')
+      $('#btn-bench-start').disabled = false
+      notice('测试已停止（已完成的部分保留）')
+      loadBenchData()
+    }
+  })
+}
+
+async function loadBenchResults(modelName) {
+  const box = $('#bench-results')
+  if (!box) return
+  try {
+    // 5.1.1：一次拉全部历史（模型不多），渲染时按顶部选中模型过滤
+    const hist = await api('GET', '/api/bench/history')
+    benchHistoryCache = hist ?? []
+    renderBenchResults()
+  } catch { box.innerHTML = '<div class="notice error">读取测试记录失败</div>' }
+}
+
+function renderBenchResults() {
+  const box = $('#bench-results')
+  if (!box) return
+  const model = paramsModel?.replace(/\.gguf$/i, '') ?? ''
+  const hist = benchHistoryCache.filter(h => h.model === model)
+  if (!hist.length) {
+    box.innerHTML = `<div class="notice">${model ? '该模型还没有测试记录。' : '还没有测试记录。'}选模型点「开始测试」。</div>`
+    return
+  }
+  const h = hist[0]   // 最近一次
+  const rows = h.combos.map(c => {
+    const isBest = c.label === h.recommend?.label
+    const warn = (c.flags ?? []).includes('vram-over')
+    const cls = isBest ? 'best' : (warn ? 'warn' : '')
+    const verdict = isBest ? '<span class="ok">★ 推荐</span>' : warn ? '<span class="mid">超92%不推荐</span>' : (c.flags ?? []).includes('pagefile-heavy') ? '<span class="mid">硬盘压力大</span>' : ''
+    return `<tr class="${cls}">
+      <td class="combo">${esc(c.label)}</td>
+      <td class="num${isBest ? ' ok' : ''}">${c.decodeTpsAvg ?? '—'}</td>
+      <td class="num">${c.promptTpsAvg ?? '—'}</td>
+      <td class="num${warn ? ' mid' : ''}">${c.vramPeakMiB ? `${(c.vramPeakMiB / 1024).toFixed(1)}GB` : '—'}</td>
+      <td class="num">${c.procMemMiB ? `${(c.procMemMiB / 1024).toFixed(1)}GB` : '—'}</td>
+      <td class="num${(c.pagefileGrowthGB ?? 0) > 4 ? ' mid' : ''}">${c.pagefileGrowthGB != null ? `+${c.pagefileGrowthGB}GB` : '—'}</td>
+      <td class="num">${verdict}</td>
+    </tr>`
+  }).join('')
+  box.innerHTML = `
+    <table class="bench-table">
+      <tr><th>参数组合</th><th>解码 t/s</th><th>预填充 t/s</th><th>显存峰值</th><th>内存</th><th>页面文件</th><th></th></tr>
+      ${rows}
+    </table>
+    <div class="bench-foot">
+      <button class="btn btn-sm btn-primary" id="btn-bench-apply">应用推荐参数</button>
+      <button class="btn btn-sm" id="btn-bench-save-preset">存为预设</button>
+      <span class="form-hint">⚠ = 超 92% 显存线，能跑但不推荐 · 测试于 ${esc(new Date(h.startedAt).toLocaleString())}</span>
+    </div>`
+  $('#btn-bench-apply')?.addEventListener('click', async () => {
+    const rec = h.recommend
+    if (!rec) { notice('没有可应用的推荐', true); return }
+    try {
+      await api('PUT', '/api/config', {
+        LLM_CTX_CAP: String(rec.params.ctx ?? ''),
+        LLM_KV_QUANT: rec.params.kvQuant ?? '',
+        LLM_CPU_MOE: rec.params.cpuMoe ?? '',
+        LLM_EXTRA_ARGS: rec.params.extraArgs ?? '',
+      })
+      await refreshStatus()
+      notice(`已应用推荐参数「${rec.label}」，重启本地模型后生效`)
+      renderModelParams()
+    } catch (e) { notice(`应用失败：${e.message}`, true) }
+  })
+  $('#btn-bench-save-preset')?.addEventListener('click', async () => {
+    const name = prompt('给这组参数起个名：', `${ggufBase(model)} 推荐参数`)
+    if (!name) return
+    try {
+      await api('POST', '/api/bench/presets', { name, model, engine: h.engine, mode: h.mode, expert: h.recommend?.params ?? null })
+      notice(`预设「${name}」已保存`)
+    } catch (e) { notice(`保存失败：${e.message}`, true) }
+  })
+}
+
 async function startDownload(url, dest, label) {
   try {
     const task = await api('POST', '/api/downloads', { url, dest, label })
-    const panel = $('#hub-files')
-    if (panel.classList.contains('hidden')) {
-      panel.classList.remove('hidden')
-      $('#hub-files-title').textContent = '下载任务'
-    }
-    ensureDownloadBar(task.fileName, task.id, task.url, task.label)
-    notice(`已开始下载：${task.fileName}`, false)
+    // 5.0.1：下载任务区已移除——不再建进度条，只维护导航徽标 + 顶部提示
+    syncDownloadsSection()
+    notice(`已开始下载：${task.fileName}（进度见侧边栏「模型」徽标）`, false)
   } catch (error) {
     notice(`下载失败：${error.message}`, true)
   }
 }
 
-/** 下载任务区的显隐：有任务才显示整块（含标题），并更新统计小字。 */
+/** 导航徽标：有下载任务在跑时显示数字（5.0.1 起下载任务区已从模型页移除）。 */
 function syncDownloadsSection() {
-  const section = $('#downloads-section')
   const running = [...downloadBars.values()].filter(b => b.state === 'running').length
-  // 导航徽标：侧边栏不打开模型页也能看到有几个任务在跑
   const badge = $('#nav-dl-badge')
   if (badge) {
     badge.textContent = running > 0 ? String(running) : ''
     badge.classList.toggle('hidden', running === 0)
   }
-  if (!section) return
-  const n = downloadBars.size
-  section.classList.toggle('hidden', n === 0)
-  const note = $('#downloads-note')
-  if (note) {
-    note.textContent = n === 0 ? '' : running > 0 ? `（${running} 个进行中 / 共 ${n} 个）` : `（${n} 个，均已结束）`
-  }
 }
 
+// 5.0.1：下载任务的进度条 UI 已按用户要求移除。这里只保留「状态记忆 + 导航徽标」：
+// 记住每个任务的状态（含重启前中断的 paused），完成时刷新模型列表，其余只更新徽标。
 function ensureDownloadBar(fileName, id, url, label = 'download') {
-  const container = $('#downloads-list')
   let bar = downloadBars.get(fileName)
-  if (bar) {
-    bar.taskId = id
-    bar.url = url
-    bar.label = label
-    syncDownloadsSection()
-    return
+  if (bar) { bar.taskId = id; bar.url = url; bar.label = label }
+  else {
+    bar = { outer: null, inner: null, sizeEl: null, action: null, del: null, taskId: id, url, label, state: 'running' }
+    downloadBars.set(fileName, bar)
   }
-  const outer = document.createElement('div')
-  outer.className = 'hub-file dl-bar'
-  // 模型名放上方，进度条在下方，操作按钮（取消/删除）单独一行
-  outer.innerHTML = `
-    <div class="dl-name">${esc(fileName)}</div>
-    <div class="dl-progress-row">
-      <div class="progress-outer"><div class="progress-inner"></div></div>
-      <span class="size">准备中</span>
-    </div>
-    <div class="dl-btns">
-      <button class="btn btn-xs dl-action">取消</button>
-      <button class="btn btn-xs dl-delete">删除任务</button>
-    </div>`
-  container.appendChild(outer)
-  bar = {
-    outer,
-    inner: outer.querySelector('.progress-inner'),
-    sizeEl: outer.querySelector('.size'),
-    action: outer.querySelector('.dl-action'),
-    del: outer.querySelector('.dl-delete'),
-    taskId: id, url, label, state: 'running',
-  }
-  downloadBars.set(fileName, bar)
   syncDownloadsSection()
-  bar.action.addEventListener('click', async () => {
-    if (bar.action.dataset.act === 'cancel') {
-      if (bar.taskId) await api('POST', `/api/downloads/${encodeURIComponent(bar.taskId)}/cancel`)
-    } else if (bar.action.dataset.act === 'resume') {
-      const task = await api('POST', '/api/downloads', { url: bar.url, label: bar.label })
-      bar.taskId = task.id
-      bar.state = 'running'
-      bar.inner.style.width = '4%'
-      bar.action.textContent = '取消'
-      bar.action.dataset.act = 'cancel'
-      syncDownloadsSection()
-    }
-  })
-  bar.del.addEventListener('click', async () => {
-    if (bar.taskId) { try { await api('DELETE', `/api/downloads/${encodeURIComponent(bar.taskId)}`) } catch { /* 忽略 */ } }
-    removeDownloadBar(fileName)
-  })
 }
 
 function removeDownloadBar(fileName) {
-  const bar = downloadBars.get(fileName)
-  if (bar) bar.outer.remove()
   downloadBars.delete(fileName)
   downloadSpeed.delete(fileName)
   syncDownloadsSection()
@@ -561,314 +749,13 @@ function removeDownloadBar(fileName) {
 function onDownloadTask(task) {
   const bar = [...downloadBars.values()].find(b => b.taskId === task.id)
   if (!bar) return
+  const wasRunning = bar.state === 'running'
   bar.state = task.state
-  const pct = task.total ? Math.round(task.downloaded / task.total * 100) : 0
-  bar.inner.style.width = `${task.total ? pct : 4}%`
-  if (task.state === 'running') {
-    // 速度/ETA：按事件间隔估算
-    const now = Date.now()
-    const prev = downloadSpeed.get(task.fileName) || { lastBytes: task.downloaded, lastTs: now, speed: 0 }
-    const dt = (now - prev.lastTs) / 1000
-    if (dt >= 0.5 && task.downloaded >= prev.lastBytes) {
-      prev.speed = (task.downloaded - prev.lastBytes) / dt
-    }
-    prev.lastBytes = task.downloaded
-    prev.lastTs = now
-    downloadSpeed.set(task.fileName, prev)
-    const speedTxt = prev.speed > 0 ? ` · ${(prev.speed / 1e6).toFixed(1)} MB/s` : ''
-    const remainTxt = task.total && prev.speed > 0 ? ` · 剩余 ${Math.ceil((task.total - task.downloaded) / prev.speed / 60)} 分钟` : ''
-    bar.action.textContent = '取消'
-    bar.action.dataset.act = 'cancel'
-    bar.sizeEl.textContent = task.total ? `${fmtBytes(task.downloaded)} / ${fmtBytes(task.total)} (${pct}%${speedTxt}${remainTxt})` : `${fmtBytes(task.downloaded)}${speedTxt}`
-  } else if (task.state === 'done') {
-    bar.sizeEl.textContent = '完成 ✓'
-    bar.inner.style.width = '100%'
-    bar.action.style.display = 'none'
+  if (task.state === 'done' && wasRunning) {
+    // 下载完成：刷新已安装模型列表
     setTimeout(async () => { await loadInstalled() }, 800)
-  } else if (task.state === 'cancelled') {
-    bar.sizeEl.textContent = `已取消（${fmtBytes(task.downloaded)}）`
-    bar.action.textContent = '续传'
-    bar.action.dataset.act = 'resume'
-    bar.action.style.display = ''
-  } else if (task.state === 'paused') {
-    // 启动器重启/退出前没下完：断点还在，点「续传」接着下
-    bar.sizeEl.textContent = `已暂停（重启前未完成，${fmtBytes(task.downloaded)}${task.total ? ` / ${fmtBytes(task.total)}` : ''}）`
-    bar.action.textContent = '续传'
-    bar.action.dataset.act = 'resume'
-    bar.action.style.display = ''
-  } else {
-    bar.sizeEl.textContent = `失败：${task.error ?? ''}`
-    bar.action.textContent = '重试'
-    bar.action.dataset.act = 'resume'
-    bar.action.style.display = ''
   }
   syncDownloadsSection()
-}
-
-// ---------- 模型广场：搜索历史 + 分页 ----------
-function hubHistory() {
-  try { return JSON.parse(localStorage.getItem('dsh-hub-history') || '[]') } catch { return [] }
-}
-function rememberHubQuery(q) {
-  if (!q) return
-  let h = hubHistory().filter(x => x !== q)
-  h.unshift(q)
-  try { localStorage.setItem('dsh-hub-history', JSON.stringify(h.slice(0, 8))) } catch { /* 忽略 */ }
-  renderHubHistory()
-}
-function renderHubHistory() {
-  const box = $('#hub-history')
-  if (!box) return
-  const h = hubHistory()
-  box.innerHTML = h.map(q => `<span class="hub-chip" data-q="${esc(q)}">${esc(q)}</span>`).join('')
-  for (const chip of box.querySelectorAll('.hub-chip')) {
-    chip.addEventListener('click', () => { $('#hub-query').value = chip.dataset.q; hubSearch(true) })
-  }
-}
-function hubMirrorUrl(suffix = '') {
-  const mirror = (status?.config?.HUB_MIRROR ?? 'https://hf-mirror.com').replace(/\/+$/, '')
-  return suffix ? `${mirror}/${suffix}` : mirror
-}
-
-async function hubSearch(reset = true) {
-  const q = $('#hub-query').value.trim()
-  const box = $('#hub-results')
-  const more = $('#btn-hub-more')
-  // 【2026-10-19 用户要求】空查询 = **热门推荐**：HuggingFace 的
-  // /api/models?search=&sort=downloads&direction=-1 返回的就是全站按下载量排序的模型，
-  // 正好当"热门"用。输入关键词后才显示搜索结果。
-  if (reset) {
-    hubResults = []
-    hubPage = 0
-    hubHasMore = true
-    box.innerHTML = `<div class="notice">${q ? '搜索中……' : '正在获取热门模型……'}</div>`
-  }
-  more.classList.add('hidden')
-  $('#btn-hub-search').disabled = true
-  try {
-    // 热门（空查询）走 q=GGUF：HF 全站下载量榜被 embedding / 语音 / 视觉占满（实测 60 条里
-    // text-generation 只有 7 条、且都不是 GGUF 仓库），而搜 "GGUF" 拿到的是
-    // **按下载量排序的 GGUF 仓库**，才是这里能直接用上的东西（用户要的就是能跑的模型）。
-    let list
-    let rawCount = 0
-    if (!q) {
-      // 【2026-10-19 用户要求】"推荐不要超过10个" + "覆盖面，像 Qwen3.8 27B 已经出现太多次了"
-      // → 一次抓 3 页（60 条），按「模型家族 + 参数量」去重，凑满 10 个**不同**模型。
-      // 只抓 1 页的话，去重后往往只剩三五个。
-      const acc = []
-      for (let p = 0; p < 3; p++) {
-        try { acc.push(...(await api('GET', `/api/hub/search?q=GGUF&page=${p}`))) } catch { break }
-        if (acc.length >= 60) break
-      }
-      // 只留"能对话 / 能看图理解"的（白名单）。
-      // 之前用的是黑名单，漏了 `image-text-to-video` —— 结果 MiniMax-H3（视频生成）混进推荐里
-      // （用户 2026-10-19：「minimax不是生成视频模型？」）。反过来用白名单就不会漏。
-      const KEEP_TAGS = new Set(['text-generation', 'image-text-to-text', 'text2text-generation'])
-      const seen = new Set()
-      const uniq = []
-      for (const m of acc) {
-        if (!KEEP_TAGS.has(m.tag)) continue
-        const k = hubFamilyKey(m.id)
-        if (seen.has(k)) continue
-        seen.add(k)
-        uniq.push(m)
-        if (uniq.length >= 10) break
-      }
-      list = uniq
-      rawCount = acc.length
-    } else {
-      list = await api('GET', `/api/hub/search?q=${encodeURIComponent(q)}&page=${hubPage}`)
-      rawCount = list.length
-    }
-    if (reset && q) rememberHubQuery(q)
-    if (hubPage === 0 && list.length === 0) {
-      box.innerHTML = `<div class="notice">${q ? '没有结果' : '暂时拿不到热门模型列表'}</div>`
-      hubEverSearched = true
-      return
-    }
-    hubResults.push(...list)
-    renderHubResults()
-    // 顶部说明：热门 or 搜索
-    if (reset) {
-      const head = document.createElement('div')
-      head.className = 'notice'
-      head.textContent = q ? `搜索「${q}」的结果（按下载量排序）` : '🔥 热门推荐（GGUF 模型 · 按下载量排序）'
-      box.prepend(head)
-    }
-    // 热门是固定 10 条，不翻页；搜索结果才按"这页返回满 20 条"判断还有没有下一页
-    hubHasMore = q ? rawCount >= 20 : false
-    if (hubHasMore) { hubPage += 1; more.classList.remove('hidden') }
-    hubEverSearched = true
-  } catch (error) {
-    if (hubPage === 0) box.innerHTML = `<div class="notice error">${esc(error.message)}</div>`
-    else notice(`加载失败：${error.message}`, true)
-  }
-  $('#btn-hub-search').disabled = false
-}
-
-/**
- * 【2026-10-19】热门推荐去重用的「模型家族键」：把同一个模型的各家再打包（unsloth / huihui-ai /
- * HauhauCS 的 Qwen3.8-27B-* 算同一个）收成一个，避免列表被同一款模型刷屏。
- * 规则：从展示名里找家族词（qwen/llama/gemma/deepseek/glm/phi/mistral/ornith/minimax/hunyuan…）
- * + 参数量（如 27b），拼成 `qwen3.8-27b` 这样的键；找不到家族词就用第一个词兜底。
- */
-function hubFamilyKey(id) {
-  const n = hubDisplayName(id).toLowerCase()
-  const fam = n.match(/(qwen[\d.]*|llama[\d.]*|gemma[\d.]*|deepseek[\w.]*|glm[\w.]*|phi[\d.]*|mistral[\w.]*|ornith[\w.]*|minimax[\w.]*|hunyuan[\w.]*|tiel[\w.]*|bonsai[\w.]*)/)
-  const size = n.match(/(\d+(?:\.\d+)?)\s*b\b/)
-  const head = fam ? fam[1] : (n.split(' ')[0] || n)
-  return head + (size ? '-' + size[1] + 'b' : '')
-}
-
-/**
- * 【2026-10-19 用户要求】给"官方 / 知名组织"的仓库打一个标识，和第三方个人量化区分开。
- * 判据是 owner（`owner/repo` 里的 owner），不是模型名 —— 名字可以随便起，组织账号不行。
- * 名单只放：模型出品方 + 公认的 GGUF 大厂/主流量化方。
- */
-const OFFICIAL_ORGS = new Set([
-  // 模型出品方
-  'qwen', 'meta-llama', 'google', 'microsoft', 'deepseek-ai', 'mistralai', 'thudm', '01-ai',
-  'baichuan-inc', 'internlm', 'moonshotai', 'minimaxai', 'zai-org', 'tencent', 'nvidia',
-  'baai', 'openai', 'allenai', 'huggingfacetb', 'ibm-granite', 'stabilityai',
-  // 公认的 GGUF 量化方
-  'ggml-org', 'unsloth', 'bartowski', 'lmstudio-community', 'thebloke', 'quantfactory',
-])
-function isOfficialRepo(id) {
-  return OFFICIAL_ORGS.has(String(id || '').split('/')[0].toLowerCase())
-}
-
-/**
- * 【2026-10-19 用户要求】列表里**只显示模型名**，不显示 GitHub 用户和版本后缀。
- * 例：`unsloth/Qwen3.8-27B-GGUF` → `Qwen3.8 27B`；
- *     `huihui-ai/Huihui-Qwen3.8-27B-abliterated-GGUF` → `Huihui Qwen3.8 27B abliterated`。
- * 完整仓库 id 仍保留在 title 提示里（鼠标悬停可见），下载/详情不受影响。
- */
-function hubDisplayName(id) {
-  let s = String(id || '')
-  const slash = s.lastIndexOf('/')
-  if (slash >= 0) s = s.slice(slash + 1)      // 去掉 owner/org
-  s = s.replace(/-gguf$/i, '')                // 去掉 -GGUF 后缀
-  s = s.replace(/[-_]+/g, ' ')                // 连字符/下划线变空格
-  return s.trim() || String(id || '')
-}
-
-function renderHubResults() {
-  const box = $('#hub-results')
-  // 【2026-10-19】详情面板会被插到"被点的那张卡"下面（原来固定在列表最末尾，
-  // 点哪条都得滚到页尾看详情）。它此刻可能就挂在列表中间，先摘下来，
-  // 否则下面的 innerHTML='' 会把它一起销毁，之后所有 $('#hub-files') 都取不到。
-  const panel = document.getElementById('hub-files')
-  if (panel) panel.remove()
-  box.innerHTML = ''
-  for (const repo of hubResults) {
-    const div = document.createElement('div')
-    div.className = 'hub-repo'
-    const desc = repo.desc || repo.tag || '模型'
-    div.innerHTML = `
-      <span class="id" title="${esc(repo.id)}">${esc(hubDisplayName(repo.id))}${isOfficialRepo(repo.id) ? '<span class="hub-official">官方</span>' : ''}${repo.likes ? ` <span class="meta">♥ ${fmtDownloads(repo.likes)}</span>` : ''}</span>
-      <span class="meta hub-repo-id">${esc(repo.id)}</span>
-      <span class="meta">${esc(desc)} · 下载 ${fmtDownloads(repo.downloads)} · <a href="${esc(hubMirrorUrl(repo.id))}" target="_blank" rel="noopener" class="hub-open">打开 ↗</a></span>`
-    div.addEventListener('click', ev => {
-      if (ev.target.closest('a')) return
-      showHubFiles(repo.id, div)
-    })
-    box.appendChild(div)
-  }
-  // 把面板挂回去：优先挂到当前选中那张卡后面，找不到就放列表末尾
-  if (panel) {
-    const idx = hubResults.findIndex(r => r.id === hubRepo)
-    const cards = box.querySelectorAll('.hub-repo')
-    if (idx >= 0 && cards[idx]) cards[idx].after(panel)
-    else box.after(panel)
-  }
-}
-
-let hubRecommend = null   // 当前仓库的硬件建议 {text, recommendedPath, levels}
-let hubModelInfo = null   // 当前仓库介绍 {intro, license}
-
-async function showHubFiles(repoId, anchorEl) {
-  const panel = $('#hub-files')
-  const list = $('#hub-files-list')
-  const infoBox = $('#hub-model-info')
-  hubRepo = repoId
-  hubRecommend = null
-  hubModelInfo = null
-  $('#hub-files-title').textContent = repoId
-  $('#hub-file-filter').value = ''
-  // 详情就近显示：插到**被点的那张卡下面**（2026-10-19，原来固定在列表末尾）
-  if (anchorEl && anchorEl.parentNode) anchorEl.after(panel)
-  panel.classList.remove('hidden')
-  // 插进去后把它滚进视野（block:'nearest' 已经可见时不乱跳）
-  try { panel.scrollIntoView({ behavior: 'smooth', block: 'nearest' }) } catch { /* 老浏览器忽略 */ }
-  list.innerHTML = '<div class="notice">加载中……</div>'
-  infoBox.innerHTML = '<div class="notice">正在获取仓库介绍与本机硬件建议……</div>'
-  try {
-    const [fileResp, info] = await Promise.all([
-      api('GET', `/api/hub/files/${encodeURIComponent(repoId)}`),
-      api('GET', `/api/hub/info/${encodeURIComponent(repoId)}`).catch(() => null),
-    ])
-    hubRepoFiles = Array.isArray(fileResp?.files) ? fileResp.files : []
-    hubRecommend = fileResp?.recommend ?? null
-    hubModelInfo = info
-    infoBox.innerHTML = renderHubModelInfo(info)
-    renderHubFiles(repoId)
-  } catch (error) {
-    list.innerHTML = `<div class="notice error">${esc(error.message)}</div>`
-    infoBox.innerHTML = ''
-  }
-}
-
-const HUB_LEVEL_CN = {
-  gpu: '可上显存',
-  hybrid: 'GPU+CPU 混合',
-  ok: '内存宽裕',
-  tight: '内存紧张',
-  over: '超出内存',
-}
-
-function renderHubModelInfo(info) {
-  if (!info && !hubRecommend) return ''
-  const parts = []
-  if (info?.intro) parts.push(`<p class="hub-intro">${esc(info.intro)}</p>`)
-  if (info?.license) parts.push(`<span class="hub-license">许可：${esc(info.license)}</span>`)
-  if (hubRecommend?.text) {
-    parts.push(`<div class="hub-recommend">💡 ${esc(hubRecommend.text)}</div>`)
-  }
-  return parts.join('')
-}
-
-function renderHubFiles(repoId) {
-  const list = $('#hub-files-list')
-  const filter = ($('#hub-file-filter')?.value ?? '').trim().toLowerCase()
-  const sort = $('#hub-file-sort')?.value ?? 'size-asc'
-  let files = [...hubRepoFiles]
-  if (filter) files = files.filter(f => f.path.toLowerCase().includes(filter))
-  if (sort === 'size-desc') files.sort((a, b) => (b.size ?? 0) - (a.size ?? 0))
-  else if (sort === 'name') files.sort((a, b) => a.path.localeCompare(b.path))
-  else files.sort((a, b) => (a.size ?? 0) - (b.size ?? 0))
-  list.innerHTML = ''
-  if (files.length === 0) {
-    list.innerHTML = '<div class="notice">该仓库没有 GGUF 文件（或筛选无结果）</div>'
-    return
-  }
-  const installed = new Set((status?.models ?? []).map(m => m.name))
-  const rec = hubRecommend ?? null
-  for (const f of files) {
-    const base = f.path.split(/[\\/]/).pop()
-    const has = installed.has(base)
-    const isRec = rec?.recommendedPath === f.path
-    const level = rec?.levels?.[f.path] ?? ''
-    const row = document.createElement('div')
-    row.className = 'hub-file'
-    row.innerHTML = `
-      <span class="name">${esc(base)} <span class="quant-tag">${esc(quantOf(base))}</span>${isRec ? ' <span class="rec-tag">推荐</span>' : ''}${level && !isRec ? ` <span class="level-tag">${esc(HUB_LEVEL_CN[level] ?? '')}</span>` : ''}${has ? ' <span class="active-tag">已安装</span>' : ''}</span>
-      <span class="size">${fmtBytes(f.size)}</span>
-      <a class="btn btn-ghost btn-xs hub-open" href="${esc(hubMirrorUrl(`${repoId}/resolve/main/${encodeURIComponent(f.path)}`))}" target="_blank" rel="noopener">直链</a>
-      <button class="btn btn-sm btn-primary" data-path="${esc(f.path)}" ${has ? 'disabled' : ''}>${has ? '已安装' : '下载'}</button>`
-    row.querySelector('button').addEventListener('click', () =>
-      startDownload(hubMirrorUrl(`${repoId}/resolve/main/${encodeURIComponent(f.path)}`), null, '模型下载'))
-    list.appendChild(row)
-  }
 }
 
 // ---------- 设置 ----------
@@ -884,7 +771,6 @@ async function loadSettings() {
       if (el.selectedIndex < 0) el.selectedIndex = 0  // 值不在选项里时回落第一项
     } else el.value = value
   }
-  $('#hub-allowlist').checked = cfg.HUB_ALLOWLIST_ONLY === '1'
   updateLlmHints()
   loadAutostart()
   if (!form.dataset.llmHintsBound) {
@@ -1283,7 +1169,7 @@ async function loadLauncherInfo() {
     const lv = $('#launcher-version')
     if (lv) lv.textContent = info.version
     const av = $('#about-launcher-version')
-    if (av) av.textContent = `启动器 V4 · ${info.version}`
+    if (av) av.textContent = `启动器 V5 · ${info.version}`
     const cl = $('#launcher-changelog')
     if (cl) cl.textContent = info.changelog
     renderUpdateBanner()
@@ -1376,22 +1262,37 @@ function bindEvents() {
       const r = await api('POST', '/api/models/import', { path })
       notice(`已导入 ${r.name}`)
       $('#import-path').value = ''
+      await refreshStatus()
       await loadInstalled()
+      loadBenchData()
     } catch (e) { notice(`导入失败：${e.message}`, true) }
   })
-  $('#btn-hub-search').addEventListener('click', () => hubSearch(true))
-  $('#hub-query').addEventListener('keydown', e => { if (e.key === 'Enter') hubSearch(true) })
-  $('#btn-hub-more').addEventListener('click', () => hubSearch(false))
-  $('#hub-file-filter').addEventListener('input', () => { if (hubRepo) renderHubFiles(hubRepo) })
-  $('#hub-file-sort').addEventListener('change', () => { if (hubRepo) renderHubFiles(hubRepo) })
-  $('#hub-allowlist').addEventListener('change', async () => {
+  // 5.1.0 模型参数区
+  $('#btn-mp-apply')?.addEventListener('click', applyModelParams)
+  $('#btn-mp-default')?.addEventListener('click', async () => {
     try {
-      await api('PUT', '/api/config', { HUB_ALLOWLIST_ONLY: $('#hub-allowlist').checked ? '1' : '0' })
+      await api('PUT', '/api/config', { LLM_CTX_CAP: '', LLM_KV_QUANT: '', LLM_CPU_MOE: '', LLM_EXTRA_ARGS: '' })
       await refreshStatus()
-      hubSearch()
-    } catch (e) { notice(`设置失败：${e.message}`, true) }
+      renderModelParams()
+      notice('已恢复默认参数')
+    } catch (e) { notice(`恢复失败：${e.message}`, true) }
   })
-  $('#btn-hub-close').addEventListener('click', () => $('#hub-files').classList.add('hidden'))
+  // 5.1.1 参数测试面板：模式改下拉（hover 出介绍），模型/引擎在顶部
+  $('#bench-mode')?.addEventListener('change', onBenchModeChange)
+  $('#bench-model')?.addEventListener('change', syncModelSelection)
+  $('#bench-engine')?.addEventListener('change', () => { renderBenchControls() })
+  $('#mp-extra-preset')?.addEventListener('change', () => {
+    const custom = $('#mp-extra-preset').value === 'custom'
+    $('#mp-extra').style.display = custom ? '' : 'none'
+    if (custom) $('#mp-extra').focus()
+  })
+  ;['#be-lm-none', '#be-lm-default', '#be-kv-q8', '#be-kv-q5', '#be-kv-f16', '#be-cm-0', '#be-cm-2', '#be-cm-4', '#be-cm-6', '#be-ctx'].forEach(id => {
+    $(id)?.addEventListener('change', updateExpertSummary)
+  })
+  $('#btn-bench-start')?.addEventListener('click', startBenchTest)
+  $('#btn-bench-stop')?.addEventListener('click', async () => {
+    try { await api('POST', '/api/bench/stop') } catch { /* 忽略 */ }
+  })
   $('#settings-form').addEventListener('submit', async e => {
     e.preventDefault()
     const body = {}
@@ -1517,7 +1418,6 @@ async function init() {
   bindEvents()
   const themeSel = bindTheme()
   if (themeSel) themeSel.addEventListener('change', () => {}) // 主题变更已在 bindTheme 内处理
-  renderHubHistory()
   openLogSource()
   try {
     await refreshStatus()
