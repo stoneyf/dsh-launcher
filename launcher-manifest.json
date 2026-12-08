@@ -1,5 +1,5 @@
 {
-    "version":  "5.4.10",
-    "notes":  "5.2.0~5.4.10 合并发布：结果表=一模型一张记录表（可应用/可删除）；参数组合按模型现算（查表→显存优先→MTP→内存/磁盘段→实测闭环 32%~98% 修正 + 二分重试）；长 prompt 回放（关 prompt cache）；Strata 引擎接入并支持 1M 上下文；参数区新增「恢复实际参数 / 测试当前参数」；推理引擎与模型绑定（去掉重复的引擎下拉）；修复快照占满 C 盘（保留策略）。",
-    "url":  "https://github.com/stoneyf/dsh-launcher/releases/download/v5.4.10/launcher-v5.4.10.zip"
+    "version":  "5.4.23",
+    "notes":  "5.4.19~5.4.23：恢复实际参数修复（Strata 端口健康判据）/ 模型页默认选在跑的模型 / 参数区提示不被渲染抹掉 / Strata 上下文按 1M 声明 / PLE 查表走文件映射省 10.4GB 内存",
+    "url":  "https://github.com/stoneyf/dsh-launcher/releases/download/v5.4.23/launcher-v5.4.23.zip"
 }

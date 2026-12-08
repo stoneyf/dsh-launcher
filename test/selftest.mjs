@@ -639,7 +639,7 @@ ok(/memAvailableMiB < 2048/.test(benchSrc), '可用内存 < 2GB 立即停（内�
   // 5.4.7：参数区「恢复实际参数」+「测试当前参数」
   ok(/export function customCombo\(/.test(benchSrc) && /opts\.mode === 'custom'/.test(benchSrc), 'bench 支持 custom 单组（测界面选择的参数，5.4.7）')
   const mainSrc547 = readFileSync(join(here, '..', 'server', 'main.mjs'), 'utf8')
-  ok(mainSrc547.includes('api\\/llm\\/actual') && mainSrc547.includes('actualLlmParams()'), '/api/llm/actual 路由 + actualLlmParams（恢复实际参数，5.4.7）')
+  ok(mainSrc547.includes('api\\/llm\\/actual') && /actualLlmParams\(/.test(mainSrc547), '/api/llm/actual 路由 + actualLlmParams（恢复实际参数，5.4.7；5.4.19 传 strataRunning）')
   ok(mainSrc547.includes('api\\/bench\\/run-custom') && mainSrc547.includes("mode: 'custom'"), '/api/bench/run-custom 路由（测试当前参数，5.4.7）')
   ok(/export function actualLlmParams\(/.test(coreSrc0) && /runningLlmRun\(\)/.test(coreSrc0), 'core 导出 actualLlmParams（读实际运行参数，5.4.7）')
   ok(/cpuMoe: moeApplied/.test(svcSrc0) && /mtp: router \? mtpEnabled\(\) : Boolean\(mtp\)/.test(svcSrc0), 'llm-run.json 记实际卸层/MTP（5.4.7/5.4.8）')

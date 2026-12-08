@@ -32,7 +32,7 @@ import { EventEmitter } from 'node:events'
 import {
   DIRS, readConfig, sleep, listGgufNames, probeModel, ctxForModel,
   killProcessTree, tcpPortBusy, isRouterMode, mtpFor, autoMoeLayers, portHolderPids,
-  resolveCtx, effectiveCpuMoe, mtpEnabled, getTotalVramMiB, kvQuantFactor,
+  resolveCtx, effectiveCpuMoe, mtpEnabled, getTotalVramMiB, kvQuantFactor, strataLaunchTarget,
 } from './core.mjs'
 import * as services from './services.mjs'
 import * as gpu from './gpu.mjs'
@@ -267,9 +267,19 @@ function killStrataProcesses() {
  *  与 llama.cpp 的差异：没有 load-mode / cpuMoe（专家排布是 Strata 自己的事），
  *  KV 用 --kv int8|q4_0|k8v4|fp16，MTP 用 --mtp on|off/auto。
  *  @param {string} size 尺寸名（Compact / UD-Q4_K_XL / IQ3_XXS …）
- *  @param {string} [family] 家族；不传则由 strataFamily(size) 反查 */
-export function buildStrataArgs(size, params, family, port) {
-  const args = ['launch', '--model', size, '--family', family ?? strataFamily(size) ?? 'qwen']
+ *  @param {string} [family] 家族；不传则由 strataFamily(size) 反查
+ *  @param {object} [custom] 自定义构建（strataLaunchTarget 的 custom 分支，含 modelPath /
+ *    customLabel）。给了就改走 `--model-path <文件> --custom-label <名>`：Strata 不认
+ *    `custom-…` 这种尺寸名（实测报「There is no model called 'custom-…'」），只有
+ *    --model-path 能让它用上磁盘上自己的 .strata。modelPath 为空时退回 --model（让它报错）。 */
+export function buildStrataArgs(size, params, family, port, custom) {
+  const args = ['launch']
+  if (custom && custom.modelPath) {
+    args.push('--model-path', String(custom.modelPath))
+    if (custom.customLabel) args.push('--custom-label', String(custom.customLabel))
+  } else {
+    args.push('--model', size, '--family', family ?? strataFamily(size) ?? 'qwen')
+  }
   // 【5.1.8 修·2026-12-08 实测】**必须带 --data-dir**：Strata 的模型文件可能不在它默认的
   // C 盘目录（本机在 D:\Strata-data）。漏了这行，它会去默认目录找、找不到就重新下载 23GB，
   // 于是 bench 的 180s 启动超时必然失败（实测三组全超时、还留下 3 个卡住的进程）。
@@ -305,8 +315,9 @@ engines.push({
   supports(modelName, modelFilePath) {
     if (String(modelName).startsWith('strata:')) {
       const id = String(modelName).slice('strata:'.length)
-      // id 带家族前缀（qwen4-35b-a3b-compact）→ 拆成家族 + 尺寸两段
-      return strataSplitId(id) ? { ok: true } : { ok: false, reason: `认不出 Strata 模型 id：${id}` }
+      // id 带家族前缀（qwen4-35b-a3b-compact）→ 拆成家族 + 尺寸两段；
+      // id 里带 -custom- 的是**自定义构建**，Strata 不认它的尺寸名，得走 --model-path（见 strataLaunchTarget）。
+      return strataLaunchTarget(id) ? { ok: true } : { ok: false, reason: `认不出 Strata 模型 id：${id}` }
     }
     if (!/\.gguf$/i.test(modelName)) return { ok: false, reason: '非 GGUF 格式' }
     const base = modelName.replace(/\.gguf$/i, '')
@@ -319,18 +330,18 @@ engines.push({
   async start(modelName, params, port) {
     const P = Number(port) || BENCH_PORT
     // modelName 是 'strata:<id>' 或 '<尺寸>.gguf'（supportMatrix 传的就是它）
-    let size, family
+    let size, family, custom = null
     if (String(modelName).startsWith('strata:')) {
       const id = String(modelName).slice('strata:'.length)
-      const split = strataSplitId(id)
-      if (!split) throw new Error(`认不出 Strata 模型 id：${modelName}`)
-      size = split.size
-      family = split.family
+      const target = strataLaunchTarget(id)
+      if (!target) throw new Error(`认不出 Strata 模型 id：${modelName}`)
+      if (target.custom) custom = target                      // 自定义构建 → --model-path/--custom-label
+      else { size = target.size; family = target.family }
     } else {
       size = strataSizeFromFile(modelName)
       if (!size) throw new Error(`认不出 Strata 的模型尺寸名：${modelName}`)
     }
-    const args = buildStrataArgs(size, params, family, P)
+    const args = buildStrataArgs(size, params, family, P, custom)
     const t0 = Date.now()
     // 只清理**本组端口**的占用者（不再全局杀 Strata 进程：会波及用户自己跑的实例）
     for (const holder of portHolderPids(P)) await killProcessTree(holder).catch(() => {})

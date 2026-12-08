@@ -348,6 +348,14 @@ async function loadInstalled() {
     const models = await api('GET', '/api/models')
     if (status) status.models = models
     renderModelSelect()
+    // 5.4.20：models 到位后再补一次默认选中（修时序：首次渲染时下拉里只有 strata 条目，
+    //   「默认选在跑的模型」够不着 GGUF；renderModelSelect 内部已按 status.services.llm 选过，
+    //   但那时模型列表还没进来——这里用刚拉到的列表重选一次）。
+    const sel = $('#bench-model')
+    if (sel && !modelPickedByUser) {
+      const cur = pickRunningModel(sel, '')
+      if (cur && [...sel.options].some(o => o.value === cur)) { sel.value = cur; syncModelSelection() }
+    }
   } catch (error) {
     console.error('模型列表加载失败', error)
   }
@@ -407,6 +415,15 @@ function engineLabelOf(id) {
   return benchEngines.find(e => e.id === id)?.label ?? (id === 'strata' ? 'Strata' : 'llama.cpp')
 }
 
+/** 5.4.20：从下拉里挑出「当前引擎正在跑的模型」那条；挑不到就返回原值。 */
+function pickRunningModel(sel, fallback) {
+  const lm = status?.services?.llm
+  if (!lm?.running || !lm?.model) return fallback
+  const cur = lm.engine === 'strata' ? `strata:${lm.model}` : String(lm.model).replace(/\.gguf$/i, '') + '.gguf'
+  const hit = [...sel.options].map(o => o.value).find(v => v === cur)
+  return hit ?? fallback
+}
+
 function renderModelSelect() {
   const sel = $('#bench-model')
   if (!sel) return
@@ -435,6 +452,11 @@ function renderModelSelect() {
   const prev = paramsModel ?? sel.value
   const hasGguf = [...sel.options].some(o => o.value && !o.value.startsWith('strata:'))
   let want = prev && [...sel.options].some(o => o.value === prev) ? prev : ''
+  // 5.4.19：没手动选过时，默认选**当前引擎正在跑的模型**（用户 2026-12-09：模型页一直停在 27B）。
+  //   status.services.llm.model 是服务实际加载的模型；strata 时它不带前缀 → 拼成 strata:<id> 再比对。
+  // 5.4.20：抽成 pickRunningModel()，loadInstalled() 拉到 models 后会再调一次（修时序：
+  //   首次渲染时 status.models 还没到位，下拉里只有 strata:* 条目，够不着 GGUF 那条）。
+  if (!modelPickedByUser) want = pickRunningModel(sel, want)
   // 用户没手动选过、当前又是 strata 条目、而且已经有 GGUF 可选 → 纠正成第一个 GGUF
   if (!modelPickedByUser && hasGguf && (!want || want.startsWith('strata:'))) {
     want = [...sel.options].map(o => o.value).find(v => v && !v.startsWith('strata:')) ?? want
@@ -449,6 +471,10 @@ function renderModelSelect() {
 function syncModelSelection() {
   const name = $('#bench-model')?.value ?? null
   paramsModel = name
+  // 5.4.21：换了模型 → 上一条参数提示过期，这里才清（原来在 renderModelParams 里清，
+  //   把「恢复实际参数」刚写的提示也抹掉了）。
+  const msgEl = $('#mp-msg')
+  if (msgEl) { msgEl.textContent = ''; msgEl.className = 'msg' }
   renderModelParams()
   renderBenchRecordsTable()   // 5.2.1：结果区跟随顶部选中模型（一个模型一张表）
   const target = $('#bench-target-note')
@@ -559,7 +585,9 @@ function renderModelParams() {
   } else {
     presetSel.value = extra || ''; customInput.style.display = extra ? '' : 'none'; customInput.value = extra
   }
-  $('#mp-msg').textContent = ''
+  // 5.4.21：这里原来顺手把 #mp-msg 清空，导致「恢复实际参数」「测试当前参数」
+  //   写完的提示立刻被下一次渲染抹掉（看起来像按钮没反应）。清空动作移到
+  //   syncModelSelection()（用户真的换了模型时才清）。
 }
 
 /** 读额外参数：下拉选常用项直接用它；选「自定义…」用输入框 */

@@ -4,6 +4,56 @@
 
 ## 更新日志
 
+### 5.4.23
+- **Strata 的 PLE 查表改走文件映射，省 10.4GB 内存**（用户 2026-12-09「对话一长，内存和显存都要爆」→「继续，注意显存内存占用」）：启动器起 Strata 时加 `--set ple-io=mmap`（引擎的 `--ple-io` 不在 launch 参数里，只能通过 `--set` 透传）。实测同一配置（Balanced-abliterated / 240K / kv int8 / 12K token prompt）对照：锁 RAM 时内存空闲 24.7→3.7GB、工作集 20.8GB；mmap 时内存空闲 24.8→14.1GB、工作集 10.1GB；短问答 134 vs 137ms、预填充 7766 vs 7741 t/s、解码 41.3 vs 41.2 t/s——**内存省 10.4GB，速度无损**。可用 `STRATA_PLE_IO` 改回 ram/direct。
+- selftest、strata-edge 保持全绿。
+### 5.4.22
+- **Strata 上下文不再被 llama.cpp 显存公式压扁**（用户 2026-12-09「问题是显存没用完啊」）：实测 1M 上下文跑通且显存反而更低（27.0 vs 27.5GB，KV 池弹性映射 `virtual, grows with the context`）。`resolveCtx()` 在 Strata 引擎时改用 LLM_CTX_CAP（1M）而不是「剩余显存 ÷ 每 token KV」→ 启动、`/api/llm/actual`、对话下拉的 contextWindow 全部按 1M 声明。
+- selftest、strata-edge 保持全绿。
+### 5.4.21
+- **「恢复实际参数」/「测试当前参数」的提示不再被抹掉**（用户 2026-12-09「继续修」）：`renderModelParams()` 末尾有一句 `$('#mp-msg').textContent = ''`，模型页每次渲染都会跑，把按钮刚写的提示立刻清空 → 看起来像按钮没反应。清空动作移到 `syncModelSelection()`（用户真的换了模型时才清）。
+- selftest 241/0、strata-edge 45/0。
+### 5.4.20
+- **模型页下拉默认选中修时序**（5.4.19 的尾巴）：首次渲染时 `status.models` 还没到位，下拉里只有 `strata:*` 条目，「默认选当前引擎在跑的模型」的逻辑够不着 GGUF 那条 → 默认仍落 27B。现在把选择抽成 `pickRunningModel()`，并在 `loadInstalled()` 拉到模型列表后用刚到的列表**再选一次**；用户手动选过就不再纠正。
+- selftest 241/0、strata-edge 45/0。
+### 5.4.19
+- **「恢复实际参数」不再误报「本地模型未运行」**（用户 2026-12-09 报）：Strata 的 `launch --no-tui` 就绪后自退，`runningLlmRun()` 按 pid 判活必然失败 → `/api/llm/actual` 报 running=false。现在 main.mjs 用端口健康判据（`llmStatus`）告诉 `actualLlmParams` 它其实在跑；`effectiveCtx()` 同口径回落 `lastLlmRun()`。
+- **模型页下拉默认选当前引擎正在跑的模型**（用户：「模型页一直是27b」）：没手动选过时按 `status.services.llm.model` 选（Strata 拼 `strata:<id>` 前缀），不再固定落到第一个 GGUF（27B 排在前面）。
+- selftest 241/0、strata-edge 45/0。
+### 5.4.18
+- **撤回 5.4.17 的图片声明**：实测 Strata 0.2.28 **还读不了图**——官方 Compact 和那个自定义包一样，`launch --vision on` 都会被降级成「pictures off」，日志原文 `cannot read pictures yet, so pictures are off`，引擎命令行里也没有视觉塔参数；真发图返回 400 `this server was started without the vision encoder`。所以不能给 Harness 声明 `input: [text, image]`，否则会把图发给它、整轮失败。
+- `--vision on` 和 `STRATA_VISION` 配置仍然保留（Strata 不认就自己降级，无害），等它支持了再打开 image 声明。
+- selftest 241/0、strata-edge 45/0。
+### 5.4.17
+- **Strata 的图片输入打开了**（用户 2026-12-09：「开启」）：之前 `startLlmStrata` 硬编码传 `--vision off`，把本来就能看图的模型关成了纯文本。现在默认 `--vision on`（视觉塔 `Qwen4-35B-A3B-Vision.strata`，0.83GB，早就装好了），配置 `STRATA_VISION` 可写 `on/off/gpu/cpu`，写 `off` 就退回纯文本。
+- 同时在 `local-strata` 这个 provider 的模型条目上声明 `input: [text, image]`——不声明的话 dsh 根本不会把图片发给它（不是模型看不到，是没送过去）。两处共用 `STRATA_VISION` 这一个开关，不会出现「引擎开了图、dsh 还在按纯文本发」的错配。
+- 代价：约 0.9GB 显存。
+- selftest 241/0、strata-edge 45/0。
+### 5.4.16
+- **没在跑的那个引擎，模型名后面加标记**（用户原话：「没跑引擎对应的模型直接灰色」）：现在显示成 `Qwen4-35B-A3B-Uncensored-Q4_K_M（llama.cpp 未运行）` / `qwen4-35b-a3b-custom-…（Strata 未运行）`，一眼能看出哪个要先切引擎。
+- 为什么不是真灰：dsh 的模型下拉**没有模型级禁用/灰色字段**（`disabled` 只用在「会话被锁」时整块禁用和搜索框 busy），`PiAiModelProfile` 只有 `name`（显示名）。真灰需要改 dsh 客户端 bundle，升级 harness 会丢，故先用显示名标出。
+- 标记跟着引擎自动切换、自动消失；模型 id 不变，选中仍照常发请求。
+- selftest 241/0、strata-edge 45/0。
+### 5.4.15
+- **修 5.4.14 按引擎分组带出的连带问题：Auto（本地优先）整组加载失败**，报 `pi-ai provider "local-llama" has no configured model "qwen4-35b-a3b-custom-…"`。原因：dsh-tasks 的本地路由用「配置的 `model.local.provider` + 服务器 `/v1/models` 自报的 id」组请求目标（`dsh-tasks/lib/index.js` 的 `localSelection()`），分组后模型挪到了 `local-strata`，provider 还写 `local-llama` 就解析不到。
+- 现在 `syncSettings()` 顺带把 `dsh-tasks-yf.config.model.local` 的 `provider` / `name` 跟引擎对齐（引擎=Strata → `local-strata` + 当前 Strata 模型 id；否则 → `local-llama` + 池里第一个 GGUF）。**只改这两个字段，其余原样保留**。
+- 注意：dsh-tasks 的插件配置在 dsh 启动时读入，所以这条要**重启 dsh** 才生效。
+- selftest 241/0、strata-edge 45/0。
+### 5.4.14
+- **对话下拉框按引擎分组**（用户原话：「按引擎分组」）：Strata 模型不再混在 `local-llama` 里，而是单独挂一个 provider `local-strata`（`displayName: Strata`），`local-llama` 带 `displayName: llama.cpp`。现在下拉框里 llama.cpp 与 Strata 各成一组。两个 provider 指向同一个 8080（同一时刻只有一个引擎在服务），选到没在跑的那个会 404，但两边都列出来、不隐藏。
+- `local-strata` 只在确实有 Strata 模型时才写；没有就删掉这条路由，避免留一条必然 404 的空路由。`agent-default-model` 的「指向已删除本地模型」判定也扩到 `local-strata`。
+- selftest 241/0、strata-edge 45/0。
+### 5.4.13
+- **修 5.4.12 的自作主张**（用户原话：「现在看不到llama的模型了」）：5.4.12 在引擎=Strata 时把 `models\` 里的 GGUF 从 `local-llama` 清单里**拿掉了**，等于替用户删了他原有的条目。现在改成**并集**——原有 GGUF 清单照旧，Strata 模型加在最前面。两个引擎共用 8080、同一时刻只有一个在服务，选到没在跑的那个会 404，但界面上不替他隐藏。
+- selftest 241/0、strata-edge 45/0。
+### 5.4.12
+- **修「对话下拉菜单没法选 Strata 模型」**（用户原话：「对话下拉菜单没法选strata模型」）：对话的模型清单来自启动器写进 `data\profiles\web\cordis.patch.yml` 的 `local-llama` provider，而那段一直只按 `models\` 里的 GGUF 生成——引擎切到 Strata 后服务端只有它自己那一个模型，于是清单里既没有 Strata 模型、又留着两个「选了就 404」的 GGUF。现在 `syncSettings()` 按引擎分流：`LLM_ENGINE=strata` 时只声明**当前选中的那个 Strata 模型**（id 取 `strata models list`，与官方/自定义构建无关）。
+- 上下文取「该模型上次真正启动时的值」（新增 `lastLlmRun()`，不看 pid 是否还活着——Strata 的 `launch --no-tui` 会自己退出，pid 校验必然失败）；拿不到才退回 `resolveCtx()`。避免 Strata 正在跑时按「显存已占满」算出一个被压扁的小窗口声明给 Harness。
+- selftest 241/0 不变。
+### 5.4.11
+- **修「Strata 自定义构建点启动必失败」**：`strata models list` 里自定义构建的 id 形如 `qwen4-35b-a3b-custom-qwen4-35b-a3b-balanced-abliterated`，旧的 `strataSplitId()` 会把它拆成尺寸 `custom-…`，而 Strata 不认这种尺寸名（实测报「There is no model called 'custom-…'. Models: … Compact, Balanced, Ultra …」）→ 界面点「启动本地模型」和 bench 起 Strata 都失败。新增 `strataLaunchTarget()`：读 Strata 自己写的运行配置 JSON（`%LOCALAPPDATA%\Strata\install\strata-<id>.json`），自定义构建改走 `--model-path <custom_source> --custom-label <display_name>`，官方构建照旧 `--model <尺寸> --family <家族>`；`services.mjs` 与 `bench.mjs` 两条启动路径都改用它。配置文件不在时（被 `strata models remove` 删了）按 id 尾段当标签，不把 `custom-…` 当尺寸喂给 Strata。
+- 实测确认 Strata 接受 `--model-path` 与 `--ple q4 / --mtp off / --vision off / --restart` 同时出现（`launch --plan` exit 0）。
+- strata-edge 断言 33 → 45 条全绿；selftest 241/0 不变。
 ### 5.4.10
 - **修「打开模型页先闪一下『该模型还没有测试记录』」**：记录表首次拉取没回来之前显示「正在读取测试记录……」，不再把「还没读到」显示成「没有记录」。
 - selftest 241/0。

@@ -17,7 +17,7 @@ import {
   tcpPortBusy, freePortAfter, sleep, portHolderPids, waitPortFree, resolveCtx,
   isRouterMode, listGgufNames, writeLlmRun, clearLlmRun, runningLlmRun, buildLlmPreset,
   readProfileEntry,
-  llmEngine, strataInstalled, strataModelId, strataSplitId, STRATA_CMD, STRATA_HOME, STRATA_DATA,
+  llmEngine, strataInstalled, strataModelId, strataSplitId, strataLaunchTarget, STRATA_CMD, STRATA_HOME, STRATA_DATA,
 } from './core.mjs'
 import { runChecks, preflight, disablePlugins, quarantineBrokenSessions } from './preflight.mjs'
 
@@ -377,6 +377,26 @@ export async function startLlm() {
   return llmStatus()
 }
 
+/** Strata 的图片输入开关（5.4.17）。默认 `on`（用户 2026-12-09 要求开启）；
+ *  `STRATA_VISION` 可写 on / off / gpu / cpu（gpu/cpu = 指定视觉塔跑在哪），非法值按 on。
+ *  代价约 0.9GB 显存（Qwen4-35B-A3B-Vision.strata 视觉塔）。 */
+function strataVision() {
+  const v = String(readConfig().STRATA_VISION ?? '').trim().toLowerCase()
+  return ['on', 'off', 'gpu', 'cpu'].includes(v) ? v : 'on'
+}
+
+/** PLE 表的存放方式（5.4.23）。默认 `mmap`。
+ *  背景（2026-12-09 实测，Balanced-abliterated + 240K + kv int8）：
+ *   - 默认（引擎自己锁 RAM）：内存空闲 24.7 → 3.7GB，引擎工作集 20.8GB
+ *   - `--set ple-io=mmap`（文件映射）：内存空闲 24.8 → 14.1GB，引擎工作集 10.1GB
+ *  速度几乎不变：短问答 134 vs 137ms、预填充 7766 vs 7741 t/s、解码 41.3 vs 41.2 t/s。
+ *  即 PLE 的 10.7GB 从「锁死的私有内存」变成「可回收的文件页缓存」，32GB 内存机器不再爆。
+ *  `STRATA_PLE_IO` 可写 mmap / ram / direct，非法值按 mmap。 */
+function strataPleIo() {
+  const v = String(readConfig().STRATA_PLE_IO ?? '').trim().toLowerCase()
+  return ['mmap', 'ram', 'direct'].includes(v) ? v : 'mmap'
+}
+
 /** 5.1.9：用 Strata 起本地模型（Ctrl 用户要求「推理引擎选那个就可以用那个」）。
  *  Strata 与 llama-server 的区别：
  *   - `strata launch --no-tui` 在服务就绪后**自己退 0**、服务留在后台 → 不能用子进程存活判状态，
@@ -387,8 +407,8 @@ async function startLlmStrata(cfg) {
   if (!strataInstalled()) throw new Error('Strata 未安装（找不到 control\\bin\\strata.cmd）。')
   const model = strataModelId()
   if (!model) throw new Error('Strata 里没有可用模型（先运行 strata launch 装一个，或改 STRATA_MODEL）。')
-  const split = strataSplitId(model.id)
-  if (!split) throw new Error(`认不出 Strata 模型 id：${model.id}`)
+  const target = strataLaunchTarget(model.id)
+  if (!target) throw new Error(`认不出 Strata 模型 id：${model.id}`)
   if (await tcpPortBusy(cfg.LLM_HOST, Number(cfg.LLM_PORT))) {
     if ((await httpStatus(`${llmBaseUrl()}/v1/models`, 1500)) === 200) {
       throw new Error(`本地大模型已在运行（端口 ${cfg.LLM_PORT} 健康检查通过）。想换配置请用「重启本地模型」。`)
@@ -397,8 +417,13 @@ async function startLlmStrata(cfg) {
   }
   syncSettings()
   const ctx = resolveCtx()
+  // 5.4.11：自定义构建（id 带 -custom-，如无审查版 …-balanced-abliterated）Strata 不认它的
+  // 尺寸名，必须走 --model-path + --custom-label；官方构建照旧 --model <尺寸> --family <家族>。
+  const head = target.custom && target.modelPath
+    ? ['launch', '--model-path', target.modelPath, '--custom-label', target.customLabel]
+    : ['launch', '--model', target.size, '--family', target.family]
   const args = [
-    'launch', '--model', split.size, '--family', split.family,
+    ...head,
     '--data-dir', STRATA_DATA,
     '--context', String(ctx),
     '--port', String(cfg.LLM_PORT),
@@ -407,7 +432,13 @@ async function startLlmStrata(cfg) {
     // 首次启动会卡在下载上（实测 160s 显存没动静）。要加速时下载好再开。
     '--mtp', mtpEnabled() ? 'on' : 'off',
     '--restart',                // 同 preset 只允许一个实例
-    '--no-tui', '--yes', '--vision', 'off',
+    // 5.4.17：图片输入不再固定关掉（用户 2026-12-09：「开启」）。Strata 的视觉塔
+    // （Qwen4-35B-A3B-Vision.strata，0.83GB）本来就装好了，之前是被这里硬编码 off 关掉的。
+    // 配置 STRATA_VISION 可改 on/off/gpu/cpu，非法值按 on 处理；显存吃紧就写 off。
+    '--no-tui', '--yes', '--vision', strataVision(),
+    // 5.4.23：PLE 查表默认走文件映射（mmap）而不是锁死内存——实测省 10.4GB 内存、速度不掉
+    // （见 strataPleIo() 注释）。`--ple-io` 不是 launch 的参数，必须用 `--set` 透传给引擎。
+    '--set', `ple-io=${strataPleIo()}`,
   ]
   const proc = spawn(STRATA_CMD, args, {
     cwd: STRATA_HOME, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, shell: true,

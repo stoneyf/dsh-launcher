@@ -391,7 +391,12 @@ route('POST', /^\/api\/models\/import$/, async (req, res) => {
 // 4.4：router 多模型热切换（代理到 llama-server 的 /models 接口）。
 // 仅在 router 模式（LLM_ROUTER=1）且 llama 已启动时可用。
 // 5.4.7：「恢复实际参数」——返回正在执行的那套参数（服务没跑时退回配置值）。
-route('GET', /^\/api\/llm\/actual$/, (req, res) => sendJson(res, 200, actualLlmParams()))
+// 5.4.19：Strata 的 launch --no-tui 就绪后自退 → pid 判活必然失败（报「本地模型未运行」），
+// 改由端口健康判据（llmStatus）告诉 actualLlmParams 它其实在跑。
+route('GET', /^\/api\/llm\/actual$/, async (req, res) => {
+  const llm = await services.llmStatus()
+  sendJson(res, 200, actualLlmParams(llm.engine === 'strata' && llm.health === true))
+})
 route('GET', /^\/api\/llm\/router\/models$/, async (req, res) => {
   try { sendJson(res, 200, { models: await services.routerModels() }) } catch (error) { sendError(res, 502, error.message) }
 })

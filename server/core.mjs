@@ -12,7 +12,7 @@ import { spawnSync } from 'node:child_process'
 import { createRequire } from 'node:module'
 import net from 'node:net'
 
-export const LAUNCHER_VERSION = '5.4.10'
+export const LAUNCHER_VERSION = '5.4.23'
 
 const serverDir = dirname(fileURLToPath(import.meta.url))
 /** 根目录：默认取 server 上一级；DSH_LAUNCHER_ROOT 可覆盖（与传给 dsh 进程的同名变量一致，便于测试与外部发现）。 */
@@ -84,6 +84,51 @@ export function strataModelId() {
   const list = strataModelList().filter(m => m.state === 'present')
   if (!list.length) return null
   return list.find(m => m.id === want) ?? list[0]
+}
+
+/** Strata 写运行配置的目录（`strata launch` 把 strata-<id>.json 落在这，不在 STRATA_HOME 下）。 */
+export const STRATA_INSTALL = join(
+  process.env.LOCALAPPDATA || join(process.env.USERPROFILE ?? '', 'AppData', 'Local'),
+  'Strata', 'install')
+
+/** 读一个 Strata 模型的运行配置（strata-<id>.json）；不存在或坏掉 → null。 */
+export function strataRunConfig(id) {
+  try {
+    return JSON.parse(readFileSync(join(STRATA_INSTALL, `strata-${String(id).trim().toLowerCase()}.json`), 'utf8'))
+  } catch { return null }
+}
+
+/** **模型 id → Strata 的启动目标**（5.4.11 补，2026-12-09 实测踩的坑）。
+ *
+ *  `strata models list` 里**自定义构建**的 id 形如
+ *  `qwen4-35b-a3b-custom-qwen4-35b-a3b-balanced-abliterated`。strataSplitId() 会把它拆成
+ *  family=`qwen4-35b-a3b` + size=`custom-qwen4-35b-a3b-balanced-abliterated`，而 Strata 不认
+ *  这种尺寸名（实测报「There is no model called 'custom-…'. Models: … Compact, Balanced, Ultra …」），
+ *  于是界面点「启动本地模型」必失败。
+ *
+ *  自定义构建要走 `--model-path <文件> --custom-label <名>`——这两个字段运行配置里都有
+ *  （custom_source / display_name），所以这里读配置来还原。
+ *
+ *  @returns {{custom:true, modelPath:string, customLabel:string, family:string}
+ *           |{custom:false, family:string, size:string} | null}  null = 连家族都拆不出来 */
+export function strataLaunchTarget(id) {
+  const split = strataSplitId(id)
+  if (!split) return null
+  const cfg = strataRunConfig(id)
+  if (cfg?.custom === true && cfg.custom_source) {
+    return {
+      custom: true,
+      modelPath: String(cfg.custom_source),
+      customLabel: String(cfg.display_name ?? id),
+      family: split.family,
+    }
+  }
+  // id 里带 -custom- 但配置文件不在（被 `strata models remove` 删了 / 换了机器）：
+  // 仍按自定义处理，否则会把 `custom-…` 当尺寸喂给 Strata。标签只能拿 id 尾段凑。
+  if (split.size.startsWith('custom-')) {
+    return { custom: true, modelPath: '', customLabel: split.size.slice('custom-'.length), family: split.family }
+  }
+  return { custom: false, family: split.family, size: split.size }
 }
 
 /** js-yaml：复用 harness 自带的那份（与 dsh 解析 profile patch 用同一个库，避免行为差异）。
@@ -640,10 +685,20 @@ function applyCtxCap(ctx) {
 
 /** 解析上下文窗口：LLM_CTX=auto 时按显存自动计算（取能容纳的最大 16K 整数倍），否则用固定值。
  *  4.4：KV 缓存量化（LLM_KV_QUANT）后每 token 的 KV 占用按系数下降，
- *  这里同步折算——否则「省下来的显存白省」，auto 算出的上下文不会变大。 */
+ *  这里同步折算——否则「省下来的显存白省」，auto 算出的上下文不会变大。
+ *  5.4.22：Strata 引擎**不走显存公式**（用户 2026-12-09「问题是显存没用完啊」+ 实测确认）——
+ *  Strata 的 KV 是弹性的（引擎日志：`kv: 0.12 of 10.31 GiB mapped ... virtual, grows with the context`），
+ *  显存不够会自动溢到内存/SSD；实测 1M 上下文比 240K 显存还低（27.0 vs 27.5GB）、问答正常。
+ *  按 llama.cpp 的「剩余显存 ÷ 每 token KV」算只会把窗口白白压到 240K。
+ *  Strata 时直接用 LLM_CTX（固定值）或 LLM_CTX_CAP 硬顶（=1M），都不设就回落 1M。 */
 export function resolveCtx() {
   const cfg = readConfig()
   const raw = String(cfg.LLM_CTX ?? '').trim().toLowerCase()
+  if (llmEngine() === 'strata') {
+    const cap = Number(cfg.LLM_CTX_CAP) || 0
+    if (raw !== 'auto' && raw !== '') return Number(cfg.LLM_CTX) || 32768
+    return cap > 0 ? cap : 1048576
+  }
   if (raw !== 'auto') return Number(cfg.LLM_CTX) || 32768
   const target = vramTargetModelPath()
   const probe = probeModel(target)
@@ -862,11 +917,11 @@ export function syncSettings() {
   // 4.4：router 模式一次把 models 目录里所有 gguf 都声明给 Harness（配合 --models-dir 热切换）；
   // 单模型模式仍只声明当前 LLM_MODEL 这一个。
   const router = isRouterMode()
-  let models
+  let llamaModels
   if (router) {
     // B（4.5）：router 模式下逐模型算上下文（不同体积的模型各拿各的），
     // 与 preset.ini 里的 ctx-size 保持一致。
-    models = listGgufNames().map(name => {
+    llamaModels = listGgufNames().map(name => {
       const p = join(DIRS.models, name)
       const mCtx = ctxForModel(p)
       const pMax = probeModel(p)?.max_output ?? 32768
@@ -881,7 +936,7 @@ export function syncSettings() {
       }
     })
   } else {
-    models = [
+    llamaModels = [
       {
         id,
         contextWindow: ctx,
@@ -890,18 +945,64 @@ export function syncSettings() {
       },
     ]
   }
+  // 5.4.12/5.4.13：让对话下拉框也能选到 Strata 模型（2026-12-09 用户报「对话下拉菜单没法选strata模型」）。
+  // 5.4.14：**按引擎分组**（用户原话「按引擎分组」）——Strata 模型单独挂一个 provider
+  //   （displayName=Strata、路由 id `local-strata`），不再混在 `local-llama` 里，
+  //   这样对话下拉框里 llama.cpp 和 Strata 各成一组。
+  //   两个 provider 指向同一个 8080（同一时刻只有一个引擎在服务），选到没在跑的那个会 404；
+  //   但两边都列出来、绝不隐藏——用户对「原有的东西少了一样」极敏感（5.4.12 的教训）。
+  const sm = strataModelId()
+  let localStrata = null
+  if (sm) {
+    // 上下文优先用**该模型上次真正启动时的值**（lastLlmRun）：Strata 在跑的时候 resolveCtx()
+    // 会因为显存已被占满而算出一个很小的窗口，声明它就等于把上下文压扁。
+    const rec = lastLlmRun()
+    const strataCtx = rec?.engine === 'strata' && rec.alias === sm.id && Number(rec.ctx) > 0
+      ? Number(rec.ctx)
+      : ctx
+    localStrata = {
+      displayName: 'Strata',
+      api: 'openai-completions',
+      baseURL: `http://${cfg.LLM_HOST}:${llmPort}/v1`,
+      apiKeyEnv: 'LLM_API_KEY',
+      // 5.4.18：**暂时不声明** `input: [text, image]`——Strata 0.2.28 实测还不支持 Qwen4 看图：
+      //   官方 Compact 与这个自定义包一样，`launch --vision on` 都会被降级，
+      //   日志明说 `cannot read pictures yet, so pictures are off`，引擎命令行里也没有视觉塔参数；
+      //   真发图会 400 `this server was started without the vision encoder`。
+      //   声明成 image 会让 Harness 把图发给它 → 整轮失败（代码里早就记着这个坑）。
+      //   等 Strata 真支持了再把 strataVisionOn() 接回来。
+      models: [{
+        id: sm.id,
+        contextWindow: strataCtx,
+        maxTokens: resolveMaxTokens(strataCtx),
+      }],
+    }
+  }
+  // 5.4.16：给「没在跑的那个引擎」的模型名加标记（用户 2026-12-09「没跑引擎对应的模型直接灰色」）。
+  // dsh 的模型下拉里**没有模型级禁用/灰色字段**（disabled 只用在会话被锁和搜索框 busy），
+  // `PiAiModelProfile` 只有 `name`（显示名，默认用 id）——所以退一步用显示名标出来：
+  // 仍然可选、不被隐藏，但一眼能看出哪个要切引擎。换引擎后下次同步自动去掉标记。
+  const llamaRunning = llmEngine() !== 'strata'
+  if (!llamaRunning) for (const m of llamaModels) m.name = `${m.id}（llama.cpp 未运行）`
+  if (localStrata !== null && llamaRunning) {
+    for (const m of localStrata.models) m.name = `${m.id}（Strata 未运行）`
+  }
   const localLlama = {
+    displayName: 'llama.cpp',
     api: 'openai-completions',
     baseURL: `http://${cfg.LLM_HOST}:${llmPort}/v1`,
     apiKeyEnv: 'LLM_API_KEY',
-    models,
+    models: llamaModels,
   }
-  // 只更新 local-llama 这一个 provider，云端 deepseek（DEEPSEEK_API_KEY）保持不动。
+  // 只更新这两个本地 provider，云端 deepseek（DEEPSEEK_API_KEY）保持不动。
   // patchProfileEntries 是整段覆盖语义，所以先把现有 providers 读出来再合回去。
   const piConfig = { providers: { deepseek: { apiKeyEnv: 'DEEPSEEK_API_KEY' } } }
   const existing = readProfileEntry('llm-pi-ai')
   if (existing?.config?.providers && typeof existing.config.providers === 'object') {
-    piConfig.providers = { ...existing.config.providers, 'local-llama': localLlama }
+    const merged = { ...existing.config.providers, 'local-llama': localLlama }
+    if (localStrata) merged['local-strata'] = localStrata
+    else delete merged['local-strata']        // 没有 Strata 模型时别留一条会 404 的空路由
+    piConfig.providers = merged
   }
   // 默认模型（4.5.6 起改）：启动器**不再替用户指定具体本地模型**。
   // 以前每次都写 `provider: local-llama, model: <当前文件>`，带来两个坏事：
@@ -916,14 +1017,35 @@ export function syncSettings() {
   const curDefault = readProfileEntry('agent-default-model')?.config
   const hasDefault = curDefault !== null && curDefault !== undefined
     && typeof curDefault.provider === 'string' && typeof curDefault.model === 'string'
-  const danglingLocal = hasDefault && curDefault.provider === 'local-llama'
-    && !models.some(m => m.id === curDefault.model)
+  const danglingLocal = hasDefault
+    && (curDefault.provider === 'local-llama' || curDefault.provider === 'local-strata')
+    && ![...llamaModels, ...(localStrata?.models ?? [])].some(m => m.id === curDefault.model)
   if (!hasDefault || danglingLocal) {
     entries.push({
       id: 'agent-default-model',
       name: '@deepseek-ai/dsh-agent-default-model',
       config: { provider: 'auto', model: 'auto' },
     })
+  }
+  // 5.4.15：dsh-tasks（Auto 本地路由）也要跟着引擎走。
+  //  它用「配置的 model.local.provider + 服务器自报的模型 id」组请求目标
+  //  （dsh-tasks/lib/index.js 的 localSelection()；单模型池时 model 直接取 /v1/models 的 id）。
+  //  引擎=Strata 时模型挂在 `local-strata` 下，provider 还写 `local-llama` 就会报
+  //  「pi-ai provider "local-llama" has no configured model "qwen4-…"」，整个 Auto 组加载失败。
+  //  只改 provider/name 两个字段，其余原样保留。
+  const tasksEntry = readProfileEntry('dsh-tasks-yf')
+  const tLocal = tasksEntry?.config?.model?.local
+  if (tLocal && typeof tLocal === 'object') {
+    const wantProvider = localStrata ? 'local-strata' : 'local-llama'
+    const poolFirst = Array.isArray(tLocal.pool) ? tLocal.pool[0]?.id : null
+    const wantName = localStrata ? sm.id : (poolFirst ?? tLocal.name)
+    if (tLocal.provider !== wantProvider || tLocal.name !== wantName) {
+      entries.push({
+        id: 'dsh-tasks-yf',
+        name: 'dsh-tasks-yf',
+        config: { ...tasksEntry.config, model: { ...tasksEntry.config.model, local: { ...tLocal, provider: wantProvider, name: wantName } } },
+      })
+    }
   }
   patchProfileEntries(entries)
 }
@@ -1049,16 +1171,30 @@ export function writeLlmRun(rec) {
   } catch { /* 落盘失败不影响启动 */ }
 }
 
+/** 最近一次启动记录，**不看 pid 是否还活着**。
+ *  为什么需要：Strata 的 `strata launch --no-tui` 在服务就绪后自己退出、服务留在后台，
+ *  pid 校验必然失败 → runningLlmRun() 返回 null，读不到实际 ctx（5.4.12 加）。 */
+export function lastLlmRun() {
+  try { return JSON.parse(readFileSync(join(DIRS.logs, 'llm-run.json'), 'utf8')) } catch { return null }
+}
+
 export function clearLlmRun() {
   try { writeFileSync(join(DIRS.logs, 'llm-run.json'), '', 'utf8') } catch { /* ignore */ }
 }
 
 /** 实际生效的上下文：服务在跑 → 用它启动时真正带上的值；没跑 → 按配置 + 显存算。
  *  原则（用户 2026-10-03 拍板）：「按准确的来」——唯一真相是实际运行的东西，
- *  绝不向 Harness 声明一个服务器给不了的窗口。 */
+ *  绝不向 Harness 声明一个服务器给不了的窗口。
+ *  5.4.19：Strata 时 pid 判活失败（launch --no-tui 自退）→ 回落 lastLlmRun()，
+ *  与 actualLlmParams 同口径。 */
 export function effectiveCtx() {
-  const ctx = Number(runningLlmRun()?.ctx)
-  return Number.isInteger(ctx) && ctx > 0 ? ctx : resolveCtx()
+  let ctx = Number(runningLlmRun()?.ctx)
+  if (!Number.isInteger(ctx) || ctx <= 0) {
+    const rec = lastLlmRun()
+    if (String(rec?.engine ?? '').toLowerCase() === 'strata') ctx = Number(rec?.ctx)
+  }
+  if (Number.isInteger(ctx) && ctx > 0) return ctx
+  return resolveCtx()
 }
 
 export function logPath(name) {
@@ -1154,10 +1290,13 @@ export function backupDirs(baseDir) {
 
 /** 5.4.7：界面「恢复实际参数」用——返回**正在执行**的那套参数。
  *  口径与 effectiveCtx 一致：服务在跑就以 logs\llm-run.json（真实启动参数）为准，
- *  没跑才退回 config（此时"实际"=下次启动会用的值）。 */
-export function actualLlmParams() {
+ *  没跑才退回 config（此时"实际"=下次启动会用的值）。
+ *  5.4.19：Strata 的 `launch --no-tui` 在服务就绪后自己退出 → runningLlmRun() 的 pid
+ *  校验必然失败（llm-run.json 记的是那个已退出的 pid）。改由调用方传 `strataRunning`
+ *  （main.mjs 用 llmStatus 的端口健康判据），为 true 时不判 pid、直接认 lastLlmRun()。 */
+export function actualLlmParams(strataRunning = false) {
   const cfg = readConfig()
-  const run = runningLlmRun()
+  const run = strataRunning ? lastLlmRun() : runningLlmRun()
   const confEngine = String(cfg.LLM_ENGINE ?? '').trim().toLowerCase() === 'strata' ? 'strata' : 'llamacpp'
   const engine = (run && run.engine === 'strata') || (!run && confEngine === 'strata') ? 'strata' : 'llamacpp'
   const base = (p) => String(p ?? '').split(/[\\/]/).pop()
