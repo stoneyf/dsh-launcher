@@ -158,40 +158,16 @@
       </div>
 
       <!-- 引擎与模型（5.1.1 置顶：参数区/测试/结果全部跟随这里的选择） -->
-      <div class="section-title">引擎与模型 <span class="section-note">未安装的引擎置灰 · 不支持的模型置灰</span></div>
-      <div class="mp-grid" style="grid-template-columns:1fr 1.4fr 1fr">
-        <div class="mp-field">
-          <label>推理引擎</label>
-          <select id="bench-engine"></select>
-        </div>
+      <div class="section-title">引擎与模型 <span class="section-note">引擎跟着模型走 · 模型、参数、测试是同一套</span></div>
+      <div class="mp-grid" style="grid-template-columns:1fr 1.4fr">
         <div class="mp-field">
           <label>模型</label>
           <select id="bench-model"></select>
         </div>
         <div class="mp-field">
-          <label>测试模式</label>
-          <div class="tip-host">
-            <select id="bench-mode">
-              <option value="simple">简单 · 约5分钟</option>
-              <option value="full" selected>详细 · 约15分钟</option>
-              <option value="expert">专家 · 自选组合</option>
-            </select>
-            <div class="tooltip" id="tip-simple" style="display:none">
-              <b>简单测试 — 快速摸底</b>
-              固定 3 组参数：load-mode（none/默认）× KV 压缩（q8_0/f16），固定 ctx 上限。装完新模型先跑这个，5 分钟知道大致水平。
-              <div class="tip-meta"><span><b>3</b> 组参数</span><span><b>≈5</b> 分钟</span><span>新装模型摸底</span></div>
-            </div>
-            <div class="tooltip" id="tip-full" style="display:none">
-              <b>详细测试 — 全面扫描</b>
-              简单全部组合 + MoE 专家档逐层扫描（不卸/2/4/6）+ 页面文件压力记录。找出速度与显存的最佳平衡点。
-              <div class="tip-meta"><span><b>9</b> 组参数</span><span><b>≈15</b> 分钟</span><span>定最终运行参数</span></div>
-            </div>
-            <div class="tooltip" id="tip-expert" style="display:none">
-              <b>专家模式 — 自由组合</b>
-              自己勾选 load-mode、KV 压缩、MoE 卸内存、ctx 上限、额外参数，自动做笛卡尔积，组合数实时显示。
-              <div class="tip-meta"><span><b>自选</b> 组合数</span><span>按勾选算</span><span>针对性验证</span></div>
-            </div>
-          </div>
+          <label>推理引擎</label>
+          <div class="eng-static" id="bench-engine-label">—</div>
+          <span class="form-hint">由模型决定：Strata 模型走 Strata，其余走 llama.cpp</span>
         </div>
       </div>
 
@@ -199,15 +175,6 @@
       <div id="model-params" class="hidden">
         <div class="section-title"><span id="mp-title">模型参数</span> <span class="section-note">改完点「应用」，重启本地模型生效</span></div>
         <div class="mp-grid">
-          <div class="mp-field">
-            <label>推理引擎</label>
-            <select id="mp-engine">
-              <option value="">llama.cpp（默认）</option>
-              <option value="strata">Strata</option>
-            </select>
-            <select id="mp-strata-model" style="margin-top:6px;display:none"></select>
-            <span class="form-hint">选 Strata 后本地模型由 Strata 启动（同一端口、同一套 /v1，dsh 无需改动）</span>
-          </div>
           <div class="mp-field">
             <label>上下文上限 <span class="pill green" id="mp-ctx-pill" style="display:none"></span></label>
             <select id="mp-ctx"></select>
@@ -260,50 +227,17 @@
           </div>
           <div class="mp-actions">
             <button class="btn btn-primary btn-sm" id="btn-mp-apply">应用并重启本地模型</button>
-            <button class="btn btn-sm" id="btn-mp-default">恢复默认</button>
+            <button class="btn btn-sm" id="btn-mp-default" title="把参数填成此刻正在执行的那套（不重启）">恢复实际参数</button>
+            <button class="btn btn-sm" id="btn-mp-test" title="按界面当下选择的参数测一组，结果加到下面的测试结果表">测试当前参数</button>
             <span class="msg" id="mp-msg"></span>
           </div>
         </div>
       </div>
 
-      <!-- 参数测试（5.1.1：按顶部选定的引擎+模型执行） -->
+      <!-- 参数测试（5.1.1：按顶部选定的引擎+模型执行；5.2.0：只剩详细模式） -->
       <div class="section-title">参数测试 <span class="section-note" id="bench-target-note">按上方选定的引擎 + 模型执行</span></div>
       <div class="bench-panel">
-        <div class="bench-desc" id="bench-desc-simple"><b>简单测试（约 8 分钟 / 4 组）</b>：load-mode（none/默认）、KV 压缩（q8_0/f16）、MTP 加速开/关对比。装完新模型快速摸底。</div>
-        <div class="bench-desc hidden" id="bench-desc-full"><b>详细测试（约 20 分钟 / 10 组）</b>：简单全部 + MoE 专家档逐层扫描（不卸/2/4/6）+ MTP × 卸层组合 + 页面文件压力记录。</div>
-        <div class="bench-expert hidden" id="bench-expert">
-          <div class="bench-expert-title"><b>专家模式</b>：勾选参数做笛卡尔积组合</div>
-          <div class="bench-expert-grid">
-            <div>
-              <div class="bench-expert-col">load-mode</div>
-              <label class="checkbox-label"><input type="checkbox" id="be-lm-none" checked> none</label>
-              <label class="checkbox-label"><input type="checkbox" id="be-lm-default" checked> 默认(auto)</label>
-            </div>
-            <div>
-              <div class="bench-expert-col">KV 压缩</div>
-              <label class="checkbox-label"><input type="checkbox" id="be-kv-q8" checked> q8_0</label>
-              <label class="checkbox-label"><input type="checkbox" id="be-kv-q5"> q5_0</label>
-              <label class="checkbox-label"><input type="checkbox" id="be-kv-f16"> f16</label>
-            </div>
-            <div>
-              <div class="bench-expert-col">MoE 专家卸内存</div>
-              <label class="checkbox-label"><input type="checkbox" id="be-cm-0" checked> 不卸</label>
-              <label class="checkbox-label"><input type="checkbox" id="be-cm-2"> ncmoe 2</label>
-              <label class="checkbox-label"><input type="checkbox" id="be-cm-4"> ncmoe 4</label>
-              <label class="checkbox-label"><input type="checkbox" id="be-cm-6"> ncmoe 6</label>
-            </div>
-            <div>
-              <div class="bench-expert-col">MTP 加速</div>
-              <label class="checkbox-label"><input type="checkbox" id="be-mtp-off" checked> 关</label>
-              <label class="checkbox-label"><input type="checkbox" id="be-mtp-on"> 开（需匹配草稿头）</label>
-            </div>
-          </div>
-          <div class="bench-expert-extra">
-            <span>ctx 上限：</span><input type="number" id="be-ctx" style="width:120px">
-            <span>额外参数：</span><input type="text" id="be-extra" style="flex:1;min-width:180px" placeholder="--load-mode none">
-          </div>
-          <div class="form-hint" id="be-summary">—</div>
-        </div>
+        <div class="bench-desc" id="bench-desc"><b>详细测试（组数按模型现算）</b>：先查这个模型的历史实测，再按 gguf 元数据算「权重装不装得进显存、最少要卸几层」——<b>显存优先段</b>：基线 32K → 抬上下文到显存 92~98% → 加 MTP（ctx 相应下调，最快那一组）；<b>内存/磁盘段</b>：逐层加内存层、ctx 同步增大，直到可用内存 &lt; 2GB；再补一组默认加载(mmap) 做磁盘/内存对照。每组测完看实测显存%，没落在 92~98% 会自动再修正一组。</div>
         <div class="bench-start-row">
           <button class="btn btn-primary" id="btn-bench-start">开始测试</button>
           <button class="btn btn-sm btn-danger-ghost hidden" id="btn-bench-stop">停止</button>
@@ -315,9 +249,15 @@
         </div>
       </div>
 
-      <!-- 测试结果（5.1.4：按顶部选中的模型显示，去掉结果区自己的下拉） -->
-      <div class="section-title">测试结果 <span class="section-note">按上方选中的模型显示</span></div>
-      <div id="bench-results" class="bench-results"><div class="notice">还没有测试记录。选模型点「开始测试」。</div></div>
+      <!-- 测试结果（5.2.1：一个模型一张表，一条测试 = 一行；可勾选、可应用、可删除） -->
+      <div class="section-title">测试结果 <span class="section-note" id="bench-records-note">按上方选中的模型显示 · 一个模型一张表</span></div>
+      <div class="bench-result-bar" id="bench-result-bar">
+        <span class="count" id="bench-records-count">共 0 条</span>
+        <span class="spacer"></span>
+        <button class="btn btn-sm" id="btn-bench-apply-rec" disabled>应用选中参数</button>
+        <button class="btn btn-sm btn-danger-ghost" id="btn-bench-del" disabled>删除选中</button>
+      </div>
+      <div id="bench-results" class="bench-results"><div class="notice">还没有测试记录。改参数点「应用」会自动测一条。</div></div>
 
       <!-- 5.0.1：下载任务区已从模型页移除（用户要求），仅保留导航徽标提示有任务在跑 -->
     </section>

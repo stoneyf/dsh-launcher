@@ -25,12 +25,14 @@
  *    现在把 autoMoeLayers() 算出的层数也纳入组合。
  */
 import { spawn, spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync, statSync, openSync, closeSync, writeSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync, statSync, openSync, closeSync, writeSync, rmSync, renameSync } from 'node:fs'
 import { join } from 'node:path'
+import { totalmem } from 'node:os'
 import { EventEmitter } from 'node:events'
 import {
   DIRS, readConfig, sleep, listGgufNames, probeModel, ctxForModel,
   killProcessTree, tcpPortBusy, isRouterMode, mtpFor, autoMoeLayers, portHolderPids,
+  resolveCtx, effectiveCpuMoe, mtpEnabled, getTotalVramMiB, kvQuantFactor,
 } from './core.mjs'
 import * as services from './services.mjs'
 import * as gpu from './gpu.mjs'
@@ -41,11 +43,23 @@ const BENCH_PORT = 8099          // 第一组的端口；后续每组 +1（避�
 /** 第 i 组用哪个端口（2026-12-08：实测同一端口复用会被上一组的 Strata runtime 拖住，
  *  出现「第 1 组成功、第 2 组失败」和「两组都失败」交替。每组独立端口最省心）。 */
 const portFor = (i) => BENCH_PORT + (Number(i) || 0)
-const VRAM_SOFT_LIMIT = 0.95     // 显存软上限：与 Auto 卸专家层的目标线一致，超了不拦截、只标「不推荐」
+const VRAM_SOFT_LIMIT = 0.98     // 5.3.3：目标区间是 92~98%，只有 >98% 才算「太满」；92~98% 是想要的结果
 const PAGEFILE_WARN_GB = 4       // 页面文件增量超过此值标「硬盘压力大」
 const BENCH_DIR = join(DIRS.logs, 'bench')
 
 // ---------- 固定提示词（每次测试可比；短/中/长文） ----------
+// 5.4.0：长 prompt 回放（用户要求「加吧，要不没有意义」）——普通 3 条提示词只有几千 token，
+// 看不出长上下文的代价；这里再喂一条 ~64K token 的长文，量真实预填充/解码。
+const LONG_PROMPT_TOKENS = 65536
+const LONG_PROMPT_SEED = '模型参数测试：这段文字会被反复拼接，目的只是把上下文占满，用来测量长上下文下的预填充与解码速度。'
+/** 拼一条大约 targetTokens 个 token 的长提示词（中文约 1 token = 1.2 字，宁多勿少）。 */
+function buildLongPrompt(targetTokens) {
+  const seed = LONG_PROMPT_SEED
+  const need = Math.ceil(targetTokens * 1.15)
+  let text = ''
+  while (text.length < need) text += seed
+  return text.slice(0, need)
+}
 const PROMPTS = [
   { id: 'short', text: '用一句话解释什么是量子纠缠。', maxTokens: 120 },
   { id: 'medium', text: '写一段 200 字左右的介绍，说明启动器如何管理本地大模型与推理引擎。', maxTokens: 400 },
@@ -441,73 +455,181 @@ export function requestStop() {
 
 function emit(type, data) { benchEvents.emit('event', { type, ...data, ts: Date.now() }) }
 
-/** 组合生成：简单/详细/专家三种模式。
- *  5.1.4：加入 MTP（投机解码）维度——模型有匹配草稿头时，额外测一组「挂草稿头」
- *  与不挂的对比，让用户直接看到加速效果；没草稿头就自动跳过。
- *  5.1.8：Strata 的维度完全不同（没有 load-mode、没有 cpuMoe，KV 只有 int8/fp16/q4_0），
- *  按 llama.cpp 那套生成会得到两组**参数完全相同**的组合（实测 q8_0 与 f16 都没传 --kv，
- *  都是 210 t/s / 20258MiB，白跑一组）。所以 Strata 单独生成：int8 / fp16 / MTP 开。 */
-function buildCombos(mode, expert, modelName, engineId) {
+/** 组合生成（5.2.0：简单/专家模式已去掉，只剩「详细」一种 + current 单组实测）。
+ *  维度：load-mode(none/默认) + MTP 对比 +（MoE）专家卸层逐层扫描。
+ *  【2026-12-08 用户要求】**KV 固定 q8_0**，不再扫 f16 那一组（原话：「测试参数组合kv固定可以固定q8，
+ *  一般不会动」）——q8_0 是生产在用的口径，f16 只多占显存、没人会切。 */
+export function buildCombos(mode, modelName, engineId) {
   const isStrata = engineId === 'strata'
-  const isMoE = /A\d+B|moe/i.test(modelName) || /35B-A3B|30B-A3B/i.test(modelName)
-  const ctx = Number(expert?.ctx) > 0
-    ? Number(expert.ctx)
-    : (isStrata ? 131072 : ctxForModel(join(DIRS.models, modelName)))   // Strata 不走 llama 的 ctx 公式
-  const base = { ctx }
-  const hasMtp = mtpFor(join(DIRS.models, modelName)) !== null
+  if (mode === 'current') return [currentCombo(modelName, engineId)]
   if (isStrata) {
-    // strata: true → comboLabel 不再打印无意义的 load-mode / 卸专家（Strata 没有这些旋钮）
-    const combos = [
-      { ...base, strata: true, loadMode: '', kvQuant: 'q8_0', cpuMoe: '', extraArgs: '', mtp: false },   // int8（默认）
-      { ...base, strata: true, loadMode: '', kvQuant: 'f16', cpuMoe: '', extraArgs: '', mtp: false },    // fp16
-      { ...base, strata: true, loadMode: '', kvQuant: 'q8_0', cpuMoe: '', extraArgs: '', mtp: true },    // MTP 开
-    ]
-    if (mode === 'simple') return combos.slice(0, 2)
-    return combos
-  }
-  if (mode === 'expert') {
-    const loadModes = expert.loadModes ?? ['none']
-    const kvs = expert.kvQuants ?? ['q8_0']
-    const moes = expert.cpuMoes ?? ['']
-    // 5.1.4：MTP 也做成勾选项（on/off），组数 = 上面三维 × MTP 维
-    const mtps = Array.isArray(expert.mtps) ? expert.mtps.filter(v => typeof v === 'boolean') : [false]
-    const extra = expert.extraArgs ?? ''
-    const out = []
-    for (const lm of loadModes) for (const kv of kvs) for (const cm of moes) for (const mt of (hasMtp && mtps.length ? mtps : [false])) {
-      out.push({ ...base, loadMode: lm, kvQuant: kv === 'f16' ? '' : kv, cpuMoe: cm, extraArgs: extra, mtp: mt === true })
+    // 5.4.3：Strata 也按同一套逻辑（用户原话「strata也是同样的逻辑」）——查表 → 上下文档位 → MTP → 闭环。
+    // 它的旋钮只有：ctx、KV(int8/f16)、MTP，没有 load-mode / 卸专家 / 逐层 KV 探测。
+    const table = listRecords(modelName)
+    const okCtx = table.filter(r => r.vramPct > 0 && r.params?.ctx).map(r => ({ ctx: r.params.ctx, pct: r.vramPct }))
+    // 表里 92~98% 的点直接用；否则按比例外推（Strata 的显存几乎全是权重+KV，没有逐层可卸）
+    let best = 131072
+    const inRange = okCtx.find(r => r.pct >= 0.92 && r.pct <= 0.98)
+    if (inRange) best = inRange.ctx
+    else if (okCtx.length) {
+      const near = okCtx.reduce((a, b) => (Math.abs(b.pct - 0.95) < Math.abs(a.pct - 0.95) ? b : a))
+      best = Math.round(near.ctx * (0.95 / near.pct))
     }
+    // 5.4.5：Strata 的 ctx 基本不占显存（实测 32K 58% → 195K 61%），所以要一档档往上加到装不下为止
+    // 5.4.6：Strata 的 ctx 几乎不占显存（实测 32K 58% → 288K 61%），所以要一路往上加：
+    // 32K → 128K → 256K → 512K → 1M，装不下时由「二分重试」收敛到真实上限。
+    const ladder = [...new Set([32768, 131072, 262144, 524288, 1048576])].sort((a, b) => a - b)
+    const out = ladder.map((ctx, i) => ({
+      strata: true, ctx, loadMode: '', kvQuant: 'q8_0', cpuMoe: '', extraArgs: '', mtp: false,
+      longCheck: i === ladder.length - 1,
+      why: i === 0 ? '基线（最小上下文）' : '显存优先：抬上下文到 92~98%',
+    }))
+    // MTP 对照（挂在最优 ctx 上）
+    out.push({ strata: true, ctx: ladder[ladder.length - 1], loadMode: '', kvQuant: 'q8_0', cpuMoe: '', extraArgs: '', mtp: true, why: '最快：加 MTP' })
     return out
   }
-  // 简单：load-mode × KV（2×2 去掉重复 = 3 组）
-  const combos = [
-    { ...base, loadMode: 'none', kvQuant: 'q8_0', cpuMoe: '', extraArgs: '', mtp: false },
-    { ...base, loadMode: 'none', kvQuant: '', cpuMoe: '', extraArgs: '', mtp: false },          // f16
-    { ...base, loadMode: '', kvQuant: 'q8_0', cpuMoe: '', extraArgs: '', mtp: false },           // 默认 load
-  ]
-  // 5.1.4：有草稿头就加一组「开 MTP」对比（其余参数取最常见的 none + q8_0）
-  if (hasMtp) combos.push({ ...base, loadMode: 'none', kvQuant: 'q8_0', cpuMoe: '', extraArgs: '', mtp: true })
-  if (mode === 'full' && isMoE) {
-    // 卸专家层：固定 2/4/6，再加当前「自动」档会算出来的层数（生产实际就在用它，
-    // 不测它就没法验证生产配置）。5.1.7 起包含。
-    const layerVals = [2, 4, 6]
-    let autoLayers = 0
-    try { autoLayers = autoMoeLayers(join(DIRS.models, modelName)) } catch { /* 探针失败就不加 */ }
-    if (autoLayers > 0 && !layerVals.includes(autoLayers)) layerVals.push(autoLayers)
-    layerVals.sort((a, b) => a - b)
-    for (const n of layerVals) combos.push({ ...base, loadMode: 'none', kvQuant: 'q8_0', cpuMoe: String(n), extraArgs: '', mtp: false })
-    // 详细模式再补「MTP + 卸层」：显存吃紧时也要能享受加速（5.1.7：跟上面同一批层数，含自动档）
-    if (hasMtp) {
-      for (const n of (autoLayers > 0 ? [autoLayers] : [2])) {
-        if (!combos.some(c => c.cpuMoe === String(n) && c.mtp === true)) {
-          combos.push({ ...base, loadMode: 'none', kvQuant: 'q8_0', cpuMoe: String(n), extraArgs: '', mtp: true })
-        }
-      }
+  const path = join(DIRS.models, modelName)
+  const probe = probeModel(path)
+  const total = getTotalVramMiB() || 0
+  const MIN_CTX = 32768
+  const weightMiB = probe?.total_bytes ? probe.total_bytes / 1048576 : 0
+  const blocks = Number(probe?.block_count) || 1
+  const moeMiB = probe?.moe_bytes ? probe.moe_bytes / 1048576 : 0
+  const perLayer = moeMiB > 0 ? Math.ceil(moeMiB / blocks) : 0      // 每层专家体积（MiB）
+  const hasMtp = mtpFor(path) !== null
+  const nativeCtx = Number(probe?.native_context) || 0
+  const capCtx = (c) => Math.max(MIN_CTX, Math.min(Math.round(c), nativeCtx > 0 ? nativeCtx : 1048576, 1048576))
+
+  // ---------- 查表：这个模型测过什么 ----------
+  const table = listRecords(modelName)
+  // 从表里推「显存 92~98% 对应的 ctx」：取 vramPct 落在 0.88~0.99 的最近一条，按比例外推
+  const tableCtx = (() => {
+    const usable = table.filter(r => r.vramPct > 0 && r.params?.ctx)
+    if (!usable.length) return 0
+    const best = usable.reduce((a, b) => (Math.abs(b.vramPct - 0.95) < Math.abs(a.vramPct - 0.95) ? b : a))
+    if (best.vramPct >= 0.92 && best.vramPct <= 0.98) return capCtx(best.params.ctx)
+    const scaled = best.params.ctx * (0.95 / best.vramPct)
+    return capCtx(scaled)
+  })()
+
+  const combos = []
+  const push = (ctx, o = {}) => {
+    const c = {
+      ctx: capCtx(ctx), loadMode: o.loadMode ?? 'none', kvQuant: 'q8_0',
+      cpuMoe: o.cpuMoe ?? '', extraArgs: '', mtp: o.mtp === true,
+      why: o.why ?? '', longCheck: o.longCheck === true,
     }
+    // 去重（同 ctx + 卸层 + mtp 只留一条）
+    if (!combos.some(x => x.ctx === c.ctx && x.cpuMoe === c.cpuMoe && x.mtp === c.mtp && x.loadMode === c.loadMode)) combos.push(c)
   }
+
+  // ---------- 稠密模型（没有专家层可卸） ----------
+  if (perLayer === 0) {
+    // 5.3.4：稠密模型的 ctx 初值按 KV 预算算（原来写死 128K，实测只有 68%，白跑一轮修正）
+    const kvTokD = (Number(probe?.kv_per_token) / 1048576) * kvQuantFactor()
+    const baseD = weightMiB + 2500
+    const kvBudget = (total * 0.95 - baseD) / (kvTokD > 0 ? kvTokD : 1)
+    const want = capCtx(tableCtx || (kvBudget > MIN_CTX ? kvBudget : 262144))
+    push(MIN_CTX, { why: '基线（最小上下文）' })
+    push(want, { longCheck: true, why: '显存优先：抬上下文到 92~98%' })
+    if (hasMtp) push(Math.round(want * 0.7), { mtp: true, why: '最快：加 MTP（ctx 相应下调）' })
+    push(want, { loadMode: '', why: '默认加载(mmap)：内存/磁盘对照' })
+    return combos
+  }
+
+  // ---------- MoE：载入量能进显存吗 ----------
+  const budget = total * 0.95
+  const cannotFit = weightMiB > budget
+  // 最少卸几层才能让权重进显存（其余靠 mmap 留磁盘）
+  const baseLayers = cannotFit ? Math.ceil((weightMiB - budget) / perLayer) : 0
+
+  // ① 基线：最小 ctx + 现算卸层（装不下的部分靠磁盘）
+  push(MIN_CTX, { cpuMoe: baseLayers ? String(baseLayers) : '', why: cannotFit ? '基线：最小 ctx + 现算卸层（其余靠磁盘）' : '基线：最小 ctx，全权重进显存' })
+
+  // ② 显存优先段：内存层降到 0（能全进显存时），否则保持最少卸层
+  const vramLayers = cannotFit ? baseLayers : 0
+  push(tableCtx || 262144, { cpuMoe: vramLayers ? String(vramLayers) : '', longCheck: true, why: '显存优先：抬上下文到 92~98%' })
+
+  // ③ 最快：加 MTP（ctx 相应下调，留出草稿头约 2.8GB）
+  if (hasMtp) {
+    const mtpCtx = Math.round((tableCtx || 262144) * 0.55)
+    push(mtpCtx, { cpuMoe: vramLayers ? String(vramLayers) : '', mtp: true, why: '最快：加 MTP（ctx 相应下调）' })
+  }
+
+  // ④ 长上下文：用 probe 的 KV 预算反推「装得下的最大 ctx」（5.3.1 修：原来直接顶模型窗口 1M，KV 必爆）
+  // 5.4.2：probe 的 kv_per_token 是 f16 口径基准，实际 KV 量化要乘系数（q8_0≈0.6）
+  const kvFactor = kvQuantFactor()
+  const kvTokMiB = (Number(probe?.kv_per_token) / 1048576) * kvFactor
+  const baseMiB = weightMiB - (vramLayers * perLayer) + 2500
+  const maxCtxKV = kvTokMiB > 0 && total ? Math.floor((total * 0.95 - baseMiB) / kvTokMiB) : 0
+  const longCtx = Math.min(maxCtxKV > 0 ? maxCtxKV : 524288, nativeCtx > 0 ? nativeCtx : 524288, 1048576)
+  if (longCtx > (tableCtx || 262144)) {
+    push(longCtx, { cpuMoe: vramLayers ? String(vramLayers) : '', longCheck: true, why: '长上下文：抬到模型窗口上限' })
+  }
+
+  // ⑤ 内存/磁盘段：关 mmap（load-mode none / 默认对照）+ 逐层加内存层，直到内存 95%
+  //    每加一层腾 ~perLayer 显存，ctx 同步 +Math.round(perLayer * 1048576 / kvPerTok)
+  const kvPerTok = (Number(probe?.kv_per_token) || 0) * kvQuantFactor()
+  const ctxPerLayer = kvPerTok > 0 ? Math.round((perLayer * 1048576) / kvPerTok) : 0
+  // 内存段只取 3 档（+4 / +12 / +20 层），避免把 40 层扫一遍（每组 2 分钟、还会撞内存上限）
+  for (const n of [baseLayers + 4, baseLayers + 12, baseLayers + 20]) {
+    if (n >= blocks) break
+    push((tableCtx || 262144) + ctxPerLayer * (n - baseLayers), { cpuMoe: String(n), why: `内存段：卸 ${n} 层 + ctx 同步增加` })
+  }
+  // 关 mmap 的对照（磁盘不兜底，权重真进内存）
+  push((tableCtx || 262144), { cpuMoe: String(baseLayers || 1), loadMode: '', why: '默认加载(mmap)：磁盘/内存对照' })
+
   return combos
 }
 
-function comboLabel(c) {
+/** 5.2.0：当前配置对应的那一组参数（改参数后自动实测用）。
+ *  口径必须和真正起服务的 startLlm 一致：ctx 走 resolveCtx/ctxForModel、KV/卸层/额外参数/
+ *  MTP 都从当前配置读，否则「实测值」测的不是生产在跑的东西。 */
+/** 5.4.7：把界面当下选择的参数拼成一条组合（「测试当前参数」用）。
+ *  与 buildCombos 无关——不查表、不推导，用户选什么就测什么。 */
+export function customCombo(engineId, params = {}) {
+  const isStrata = engineId === 'strata'
+  const ctx = Math.max(2048, Math.min(Math.round(Number(params.ctx) || 32768), 1048576))
+  const kv = String(params.kvQuant ?? '').trim()
+  return {
+    strata: isStrata,
+    ctx,
+    loadMode: String(params.loadMode ?? '').trim(),
+    // Strata 的 KV 只有 int8 口径（记录里统一记 q8_0），不认 f16/q5/q4
+    kvQuant: isStrata ? 'q8_0' : kv,
+    cpuMoe: String(params.cpuMoe ?? '').trim(),
+    extraArgs: String(params.extraArgs ?? '').trim(),
+    mtp: params.mtp === true,
+    longCheck: params.longCheck === true,
+    why: '手动测试：界面当前选择的参数',
+  }
+}
+
+function currentCombo(modelName, engineId) {
+  if (engineId === 'strata') {
+    // Strata 的旋钮只有 KV（int8/f16）与 MTP；ctx 沿用它的 128K 口径。
+    return { strata: true, ctx: 131072, loadMode: '', kvQuant: 'q8_0', cpuMoe: '', extraArgs: '', mtp: mtpEnabled() }
+  }
+  const cfg = readConfig()
+  const p = join(DIRS.models, modelName)
+  const moe = effectiveCpuMoe(p)
+  const cpuMoe = moe?.mode === 'all' ? 'all'
+    : (moe?.mode === 'layers' && Number(moe.layers) > 0 ? String(moe.layers) : '')
+  const extra = String(cfg.LLM_EXTRA_ARGS ?? '').trim()
+  const rawCtx = String(cfg.LLM_CTX ?? '').trim().toLowerCase()
+  // LLM_CTX 是数字 → 用它；是 auto → 按**这个模型**的公式算（与 buildLlmPreset 的逐模型口径一致）。
+  const ctx = rawCtx === 'auto' ? ctxForModel(p) : resolveCtx()
+  return {
+    ctx,
+    loadMode: /--load-mode\s+none/.test(extra) ? 'none' : '',
+    kvQuant: String(cfg.LLM_KV_QUANT ?? ''),
+    cpuMoe,
+    extraArgs: extra,
+    mtp: mtpEnabled(),
+  }
+}
+
+export function comboLabel(c) {
   // Strata 没有 load-mode / 卸专家这些旋钮 → 只报它真正会变的：ctx、KV、MTP
   if (c.strata === true) {
     const parts = [`ctx ${Math.round(c.ctx / 1024)}K`, c.kvQuant === 'f16' ? 'KV fp16' : 'KV int8']
@@ -533,7 +655,7 @@ async function runPrompt(combo, prompt, engineId, port) {
   for (let attempt = 0; attempt < 2; attempt++) {
     const t0 = Date.now()
     const body = strata
-      ? JSON.stringify({ messages: [{ role: 'user', content: prompt.text }], max_tokens: prompt.maxTokens, temperature: 0 })
+      ? JSON.stringify({ messages: [{ role: 'user', content: prompt.text }], max_tokens: prompt.maxTokens, temperature: 0, cache_prompt: false })
       : JSON.stringify({ prompt: prompt.text, n_predict: prompt.maxTokens, cache_prompt: false, temperature: 0 })
     const r = await fetch(`http://127.0.0.1:${P}${strata ? '/v1/chat/completions' : '/completion'}`, {
       method: 'POST',
@@ -571,6 +693,7 @@ async function runCombo(engine, modelName, combo, baseMem, baseVram, basePage, p
   const prompts = []
   let peakVram = null
   let peakProcMem = 0
+  let longPrompt = null
   try {
     for (const p of PROMPTS) {
       // 每条提示词期间采一次显存峰值（采样间隔 500ms 由 llama-server 自身负载决定，这里取前后包夹）
@@ -580,6 +703,32 @@ async function runCombo(engine, modelName, combo, baseMem, baseVram, basePage, p
       peakVram = Math.max(peakVram ?? 0, v0 ?? 0, v1 ?? 0)
       prompts.push(res)
       emit('progress', { model: modelName, combo: comboLabel(combo), prompt: p.id, decodeTps: res.decodeTps })
+    }
+    // 5.4.0：长 prompt 回放（只对标记了 longCheck 的组合跑，避免每组都多花一分多钟）
+    if (combo.longCheck === true && combo.ctx >= LONG_PROMPT_TOKENS + 4096) {
+      const text = buildLongPrompt(LONG_PROMPT_TOKENS)
+      const t0 = Date.now()
+      const r = await fetch(`http://127.0.0.1:${port}${engine.id === 'strata' ? '/v1/chat/completions' : '/completion'}`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(engine.id === 'strata'
+          ? { messages: [{ role: 'user', content: text }], max_tokens: 96, temperature: 0, cache_prompt: false }
+          : { prompt: text, n_predict: 96, cache_prompt: false, temperature: 0 }),
+        signal: AbortSignal.timeout(900000),
+      })
+      if (r.ok) {
+        const jj = await r.json()
+        const pt = jj.timings?.prompt_n ?? null
+        const pms = jj.timings?.prompt_ms ?? null
+        const dn = jj.timings?.predicted_n ?? null
+        const dms = jj.timings?.predicted_ms ?? null
+        longPrompt = {
+          promptTokens: pt,
+          promptTps: pt && pms ? Math.round(pt / (pms / 1000)) : null,
+          decodeTps: dn && dms ? Math.round(dn / (dms / 1000)) : null,
+          ms: Date.now() - t0,
+        }
+        emit('progress', { model: modelName, combo: comboLabel(combo), prompt: `long-${pt ?? '?'}tok`, decodeTps: longPrompt.decodeTps })
+      }
     }
   } finally {
     peakProcMem = procMemMiB(started.pid)
@@ -606,7 +755,14 @@ async function runCombo(engine, modelName, combo, baseMem, baseVram, basePage, p
     vramPct,
     procMemMiB: peakProcMem || null,
     memAvailableMiB: mem.availableMiB,
+    longPrompt,
     pagefileGrowthGB: pageGrowthGB !== null ? Number(pageGrowthGB.toFixed(2)) : null,
+    // 5.3.0：内存占用%（闭环要用；mmap 时已用会虚高，所以要配合 memAvailableMiB 一起看）
+    memUsedPct: (() => {
+      const totalRam = totalmem()
+      if (!totalRam || mem.availableMiB === null) return null
+      return Number(((1 - (mem.availableMiB / (totalRam / 1048576))) * 100).toFixed(1))
+    })(),
     flags,
     finishedAt: new Date().toISOString(),
   }
@@ -628,7 +784,9 @@ function recommend(results) {
 
 /**
  * 启动一次测试。
- * @param {{model:string, engine?:string, mode?:'simple'|'full'|'expert', expert?:object}} opts
+ * @param {{model:string, engine?:string, mode?:'full'|'current'}} opts
+ *   mode=full   → 详细测试（扫 load-mode / MTP / 卸专家层，KV 固定 q8_0）
+ *   mode=current→ 按当前配置只测一组（改参数后自动触发，结果写 vram-estimate 的 current）
  */
 export async function startBench(opts) {
   if (running) throw new Error('已有测试在进行中')
@@ -642,8 +800,13 @@ export async function startBench(opts) {
   if (!engine.installed()) throw new Error(`${engine.label} 未安装`)
   const sup = engine.supports(modelName, modelPath)
   if (!sup.ok) throw new Error(`${engine.label} 不支持该模型：${sup.reason}`)
-  const mode = ['simple', 'full', 'expert'].includes(opts.mode) ? opts.mode : 'simple'
-  const combos = buildCombos(mode, opts.expert ?? {}, modelName, engine.id)
+  // 5.2.0：模式只剩两种——'full'（详细，按钮触发）与 'current'（当前配置实测，改参数后自动触发）。
+  // 旧记录里的 simple/expert 一律按 full 处理（组合表已没有这两个分支）。
+  // 5.4.7：'custom' = 按界面当下选择的参数只测一组（不查表、不推导、不改配置）
+  const mode = opts.mode === 'current' ? 'current' : (opts.mode === 'custom' ? 'custom' : 'full')
+  const combos = mode === 'custom'
+    ? [customCombo(engine.id, opts.params ?? {})]
+    : buildCombos(mode, modelName, engine.id)
   if (!combos.length) throw new Error('没有要测的参数组合')
 
   mkdirSync(BENCH_DIR, { recursive: true })
@@ -685,28 +848,96 @@ export async function startBench(opts) {
         try {
           const r = await runCombo(engine, modelName, combo, baseMem, baseVram, basePage, port)
           results.push(r)
-          emit('result', { combo: r.label, decodeTps: r.decodeTpsAvg, vramPeakMiB: r.vramPeakMiB })
+          emit('result', { combo: r.label, decodeTps: r.decodeTpsAvg, vramPeakMiB: r.vramPeakMiB, vramPct: r.vramPct, memAvailableMiB: r.memAvailableMiB })
+          // 5.3.0 闭环：实测显存没落在 92~98% → 同一层数追加一组修正（每组最多一次）
+          try {
+            // 5.3.1 修：显存 = 权重(基座) + KV(ctx)，ctx 只占小头——按比例外推永远抬不到 92~98%。
+            // 用同组（同卸层/同 MTP/同加载方式）的实测点做线性拟合 vram = a + k·ctx，再解 0.95·总量。
+            const probeLocal = probeModel(join(DIRS.models, modelName))
+            const nativeCtxLocal = Number(probeLocal?.native_context) || 1048576
+            const fixLevel = Number(combo.fixLevel) || 0
+          if (fixLevel < 2 && r.vramPct !== null && (r.vramPct < 0.92 || r.vramPct > 0.98)) {
+              const key = `${combo.cpuMoe}|${combo.mtp === true}|${combo.loadMode}`
+              const pts = results
+                .filter(x => x.vramPeakMiB && x.params && `${x.params.cpuMoe}|${x.params.mtp === true}|${x.params.loadMode}` === key)
+                .map(x => ({ ctx: x.params.ctx, mib: x.vramPeakMiB }))
+              const totalVram = getTotalVramMiB() || 0
+              const targetMiB = totalVram * 0.95
+              let want = 0
+              if (pts.length >= 2 && totalVram) {
+                const p1 = pts[pts.length - 1]
+                const p2 = pts[pts.length - 2]
+                const k = (p1.mib - p2.mib) / Math.max(1, p1.ctx - p2.ctx)
+                if (k > 0.0005) want = Math.round(p2.ctx + (targetMiB - p2.mib) / k)
+              } else if (totalVram) {
+                // 只有一个点：用 probe 的 KV 每 token 估斜率，反推截距
+                const kvTok = (Number(probeLocal?.kv_per_token) / 1048576) * kvQuantFactor()   // MiB / token
+                if (kvTok > 0) {
+                  const base = r.vramPeakMiB - kvTok * r.params.ctx
+                  want = Math.round((targetMiB - base) / kvTok)
+                }
+              }
+              // 5.3.5 / 5.4.1：拟合目标超过模型窗口 = 窗口就是天花板；want<=0 时**直接跳过**
+            // （原来把 want 归零后又被 Math.max(want,32768) 夹成 32K，结果追加了一组 ctx 32K 的无效修正）
+            const capped = want > nativeCtxLocal || want <= 0
+              ? 0
+              : Math.min(Math.max(want, 32768), nativeCtxLocal, 1048576)
+              if (capped > 0 && Math.abs(capped - r.params.ctx) > Math.max(4096, r.params.ctx * 0.02) && combos.length < 14) {
+                combos.splice(ci + 1, 0, { ...combo, ctx: capped, corrected: true, longCheck: true, fixLevel: fixLevel + 1, why: `修正${fixLevel + 1}：实测 ${(r.vramPct * 100).toFixed(0)}% → ctx ${Math.round(capped / 1024)}K（线性拟合）` })
+                if (running) running.total = combos.length
+              }
+            }
+
+          } catch (e) {
+            emit('warn', { message: `闭环修正跳过：${e.message}` })
+          }          // 内存硬闸：可用内存 < 2GB（要开始换页）就停，后面的组合不再跑
+          if (r.memAvailableMiB !== null && r.memAvailableMiB < 2048) {
+            emit('phase', { phase: 'memory-limit', memAvailableMiB: r.memAvailableMiB })
+            break
+          }
         } catch (error) {
           emit('combo-error', { combo: comboLabel(combo), error: error.message })
+          // 5.4.5：ctx 太大导致加载失败 → 在当前 ctx 与上一次成功 ctx 之间二分重试（最多 2 次），
+          // 这样「不断加 ctx 直到装不下」能自己找到上限，而不是一次失败就放弃。
+          const fixLevelErr = Number(combo.fixLevel) || 0
+          if (fixLevelErr < 2 && combos.length < 14) {
+            const key = `${combo.cpuMoe}|${combo.mtp === true}|${combo.loadMode}|${combo.strata === true}`
+            const okPts = results
+              .filter(x => x.params && `${x.params.cpuMoe}|${x.params.mtp === true}|${x.params.loadMode}|${x.params.strata === true}` === key)
+              .map(x => x.params.ctx)
+            const prevOk = okPts.length ? Math.max(...okPts) : 32768
+            const mid = Math.round((prevOk + combo.ctx) / 2)
+            if (mid > prevOk * 1.1 && mid < combo.ctx) {
+              combos.splice(ci + 1, 0, { ...combo, ctx: mid, corrected: true, fixLevel: fixLevelErr + 1, why: `二分重试：${Math.round(combo.ctx / 1024)}K 装不下 → ${Math.round(mid / 1024)}K` })
+              if (running) running.total = combos.length
+            }
+          }
         }
         if (running) running.done += 1
       }
 
-      // ④ 落盘 + 推荐
+      // ④ 写入「这个模型的记录表」+ 推荐（5.2.1：不再每次测试单独存档，一个模型一个记录文件）
       const rec = recommend(results)
-      const outFile = join(BENCH_DIR, `${modelName.replace(/[\\/:*?"<>|]/g, '_')}-${new Date(startedAt).toISOString().replace(/[:.]/g, '-')}.json`)
-      writeFileSync(outFile, JSON.stringify({
-        model: modelName, engine: engine.id, mode,
-        startedAt: new Date(startedAt).toISOString(),
-        baseline: baseMem, results, recommend: rec,
-        aborted: running?.stopRequested === true,
-      }, null, 2) + '\n', { encoding: 'utf8' })
-      emit('done', { file: outFile, results: results.length, recommend: rec })
+      const appended = appendRecords({
+        modelName, engineId: engine.id, mode,
+        testedAt: new Date(startedAt).toISOString(),
+        results, recommend: rec,
+      })
+      emit('done', { model: modelName, results: results.length, records: appended.length, recommend: rec, mode })
 
-      // ⑤ 实测结果回写 vram-estimate.json 的 bench 字段（Auto 门禁/模型页参考）
-      try { writeBenchToEstimate(modelName, rec, results) } catch { /* 不影响主流程 */ }
+      // ⑤ 实测结果回写 models\vram-estimate.json：
+      //    - current（改参数后的实测）→ 写 `current` 字段，**dsh-tasks 门禁直接读它**；
+      //    - full（详细测试）→ 写 `bench` 字段（推荐组合，模型页/ctx 下拉参考）。
+      try {
+        if (mode === 'current') {
+          if (results.length) writeCurrentToEstimate(modelName, results[0])
+        } else if (mode === 'full') {
+          // custom（手动测界面选择的组合）不写 bench/current：它不是生产在用的那套配置
+          writeBenchToEstimate(modelName, rec, results)
+        }
+      } catch { /* 不影响主流程 */ }
     } catch (error) {
-      emit('error', { error: error.message })
+      emit('error', { error: error.message, mode })
     } finally {
       // ⑥ 恢复原服务
       if (llmWasRunning) {
@@ -750,42 +981,223 @@ function writeBenchToEstimate(modelName, rec, results) {
   writeFileSync(file, JSON.stringify(data, null, 2) + '\n', { encoding: 'utf8' })
 }
 
-// ---------- 历史记录 / 预设 ----------
-export function benchHistory(modelName) {
-  if (!existsSync(BENCH_DIR)) return []
-  const out = []
-  for (const f of readdirSync(BENCH_DIR)) {
-    if (!f.endsWith('.json')) continue
-    if (modelName && !f.startsWith(modelName.replace(/[\\/:*?"<>|]/g, '_'))) continue
-    try {
-      const j = JSON.parse(readFileSync(join(BENCH_DIR, f), 'utf8'))
-      out.push({
-        file: f,
-        model: j.model, engine: j.engine, mode: j.mode,
-        startedAt: j.startedAt, aborted: j.aborted === true,
-        combos: (j.results ?? []).map(r => ({
-          label: r.label, decodeTpsAvg: r.decodeTpsAvg, promptTpsAvg: r.promptTpsAvg,
-          vramPeakMiB: r.vramPeakMiB, vramPct: r.vramPct, procMemMiB: r.procMemMiB,
-          pagefileGrowthGB: r.pagefileGrowthGB, flags: r.flags ?? [],
-          params: r.params,
-        })),
-        recommend: j.recommend ?? null,
-      })
-    } catch { /* 损坏的跳过 */ }
+/** 5.2.0：把「当前配置实测」写进 models\vram-estimate.json 的 **current** 字段。
+ *  dsh-tasks 门禁的 need 直接读它（用户原话：「插件直接读这个数就行」）——
+ *  这是真实峰值（含 MTP/mmproj/KV 的全部占用），不再需要 +1024 余量。 */
+function writeCurrentToEstimate(modelName, r) {
+  const file = join(DIRS.models, 'vram-estimate.json')
+  let data = {}
+  try { data = JSON.parse(readFileSync(file, 'utf8')) } catch { /* 没有就新建 */ }
+  const id = modelName.replace(/\.gguf$/i, '')
+  data[id] = {
+    ...(data[id] ?? {}),
+    current: {
+      testedAt: new Date().toISOString(),
+      ctx: r.params?.ctx ?? null,
+      kvQuant: r.params?.kvQuant || 'f16',
+      loadMode: String(r.params?.loadMode ?? ''),
+      cpuMoe: r.params?.cpuMoe || '',
+      extraArgs: r.params?.extraArgs || '',
+      mtp: r.params?.mtp === true,
+      decodeTps: r.decodeTpsAvg ?? null,
+      promptTpsAvg: r.promptTpsAvg ?? null,
+      vramPeakMiB: r.vramPeakMiB ?? null,
+      vramPct: r.vramPct ?? null,
+      procMemMiB: r.procMemMiB ?? null,
+      source: 'measure',
+    },
   }
-  return out.sort((a, b) => String(b.startedAt).localeCompare(String(a.startedAt)))
+  writeFileSync(file, JSON.stringify(data, null, 2) + '\n', { encoding: 'utf8' })
+}
+// ---------- 测试记录（5.2.1：每模型一个记录文件，一条测试 = 一行） ----------
+//  用户要求（原话）：「模型参数结果应该是一条条记录，每条记录可以选择和删除，不是每次测试都
+//  单独存档。每个模型只有一个表格。」 → 存储从「logs\bench\<模型>-<时间>.json」改成
+//  「logs\bench\records\<模型>.json = { model, updatedAt, records: [...] }」，追加式。
+//  旧存档（每次运行一个文件）在第一次读取时迁移进记录表，原文件挪到 logs\bench\_legacy\。
+const RECORDS_DIR = join(BENCH_DIR, 'records')
+const LEGACY_DIR = join(BENCH_DIR, '_legacy')
+const safeModelName = (m) => String(m ?? '').replace(/[\\/:*?"<>|]/g, '_')
+const recordsFileOf = (modelName) => join(RECORDS_DIR, `${safeModelName(modelName)}.json`)
+
+function readRecordsOf(modelName) {
+  try {
+    const j = JSON.parse(readFileSync(recordsFileOf(modelName), 'utf8'))
+    return { model: modelName, updatedAt: j.updatedAt ?? null, records: Array.isArray(j.records) ? j.records : [] }
+  } catch { return { model: modelName, updatedAt: null, records: [] } }
 }
 
-/** 已测模型清单（给 GUI「已测模型」下拉）：[{model, runs, lastTestedAt, bestDecodeTps}] */
+function writeRecordsOf(modelName, doc) {
+  mkdirSync(RECORDS_DIR, { recursive: true })
+  doc.model = modelName
+  doc.updatedAt = new Date().toISOString()
+  writeFileSync(recordsFileOf(modelName), JSON.stringify(doc, null, 2) + '\n', { encoding: 'utf8' })
+}
+
+/** 旧「一次运行一个文件」→ 记录表（只跑一次；跑过就把旧文件挪进 _legacy）。 */
+function migrateLegacyRuns() {
+  if (!existsSync(BENCH_DIR)) return
+  const files = readdirSync(BENCH_DIR).filter(f => f.endsWith('.json'))
+  if (!files.length) return
+  for (const f of files) {
+    try {
+      const j = JSON.parse(readFileSync(join(BENCH_DIR, f), 'utf8'))
+      if (!j || !j.model || !Array.isArray(j.results)) continue
+      const doc = readRecordsOf(j.model)
+      const rec = j.recommend ?? null
+      const testedAt = j.startedAt ?? new Date().toISOString()
+      const mode = j.mode === 'current' ? 'current' : 'full'
+      const fresh = j.results.map((r, idx) => toRecord({
+        modelName: j.model, engineId: j.engine ?? 'llamacpp', mode, testedAt,
+        r, recommended: rec?.label === r.label,
+        index: idx, current: mode === 'current' && idx === 0,
+      })).filter(Boolean)
+      // 已在记录表里的（同 testedAt + label）不重复搬
+      const exists = new Set(doc.records.map(r => `${r.testedAt}|${r.label}`))
+      const add = fresh.filter(r => !exists.has(`${r.testedAt}|${r.label}`))
+      if (add.length) {
+        doc.records = [...add, ...doc.records].sort((a, b) => String(b.testedAt).localeCompare(String(a.testedAt)))
+        normalizeCurrentFlag(doc)
+        writeRecordsOf(j.model, doc)
+      }
+      mkdirSync(LEGACY_DIR, { recursive: true })
+      try { renameSync(join(BENCH_DIR, f), join(LEGACY_DIR, f)) } catch { /* 搬不动就留着，下次跳过 */ }
+    } catch { /* 坏文件跳过 */ }
+  }
+}
+
+/** 一条记录 = 一次测试里的一组参数及其实测指标。 */
+function toRecord({ modelName, engineId, mode, testedAt, r, recommended, index, current }) {
+  if (!r || !r.params) return null
+  const id = `${new Date(testedAt).getTime().toString(36)}-${index ?? 0}`
+  return {
+    id,
+    model: modelName,
+    engine: engineId,
+    mode,
+    testedAt,
+    label: r.label ?? comboLabel(r.params),
+    params: r.params,
+    loadMs: r.loadMs ?? null,
+    decodeTpsAvg: r.decodeTpsAvg ?? null,
+    promptTpsAvg: r.promptTpsAvg ?? null,
+    vramPeakMiB: r.vramPeakMiB ?? null,
+    vramPct: r.vramPct ?? null,
+    procMemMiB: r.procMemMiB ?? null,
+    pagefileGrowthGB: r.pagefileGrowthGB ?? null,
+    memUsedPct: r.memUsedPct ?? null,
+    longPrompt: r.longPrompt ?? null,
+    why: r.params?.why ?? r.why ?? '',
+    flags: Array.isArray(r.flags) ? r.flags : [],
+    recommended: recommended === true,
+    current: current === true,
+  }
+}
+
+/** 每个模型只留一条「当前使用」——最新那次实测（旧存档迁移会把多条标成 current）。 */
+function normalizeCurrentFlag(doc) {
+  const recs = doc.records ?? []
+  let keep = null
+  for (const r of recs) {
+    if (r.current !== true) continue
+    if (!keep || String(r.testedAt) > String(keep.testedAt)) keep = r
+  }
+  for (const r of recs) r.current = (r === keep)
+  // 一条 current 都没有时，退回「最新一条 current 模式的记录」
+  if (!keep) {
+    const newest = recs.find(r => r.mode === 'current')
+    if (newest) newest.current = true
+  }
+}
+
+/** 追加一批记录；mode=current 时把旧的 current 标记清掉（只有最新那次实测是「当前使用」）。 */
+function appendRecords({ modelName, engineId, mode, testedAt, results, recommend: rec }) {
+  const doc = readRecordsOf(modelName)
+  const fresh = results.map((r, idx) => toRecord({
+    modelName, engineId, mode, testedAt, r,
+    recommended: rec?.label === r.label, index: idx,
+    current: mode === 'current' && idx === 0,
+  })).filter(Boolean)
+  if (mode === 'current') for (const r of doc.records) r.current = false
+  doc.records = [...fresh, ...doc.records].sort((a, b) => String(b.testedAt).localeCompare(String(a.testedAt)))
+  normalizeCurrentFlag(doc)
+  writeRecordsOf(modelName, doc)
+  return fresh
+}
+
+/** 列出记录（不传 modelName = 全部模型）。新→旧。 */
+export function listRecords(modelName) {
+  migrateLegacyRuns()
+  if (!existsSync(RECORDS_DIR)) return []
+  const out = []
+  for (const f of readdirSync(RECORDS_DIR)) {
+    if (!f.endsWith('.json')) continue
+    try {
+      const j = JSON.parse(readFileSync(join(RECORDS_DIR, f), 'utf8'))
+      if (!Array.isArray(j.records)) continue
+      if (modelName && j.model !== modelName) continue
+      for (const r of j.records) out.push({ ...r, model: r.model ?? j.model })
+    } catch { /* 坏文件跳过 */ }
+  }
+  return out.sort((a, b) => String(b.testedAt).localeCompare(String(a.testedAt)))
+}
+
+/** 删除选中记录；删掉的如果是「当前使用」，把 current 顺延给最新的同类记录并回写 vram-estimate。 */
+export function deleteRecords(modelName, ids) {
+  const idSet = new Set((Array.isArray(ids) ? ids : [ids]).map(String))
+  if (!idSet.size) return { ok: false, reason: '没有选中记录' }
+  const doc = readRecordsOf(modelName)
+  const before = doc.records.length
+  const removedCurrent = doc.records.some(r => idSet.has(String(r.id)) && r.current === true)
+  doc.records = doc.records.filter(r => !idSet.has(String(r.id)))
+  if (doc.records.length === before) return { ok: false, reason: '记录不存在' }
+  if (removedCurrent) {
+    const next = doc.records.find(r => r.mode === 'current')
+    if (next) {
+      next.current = true
+      try { writeCurrentToEstimate(modelName, nextFromRecord(next)) } catch { /* 回写失败不影响删除 */ }
+    }
+  }
+  writeRecordsOf(modelName, doc)
+  return { ok: true, deleted: before - doc.records.length, remaining: doc.records.length }
+}
+
+/** 记录 → writeCurrentToEstimate 需要的形状（它要 r.params / decodeTpsAvg 等）。 */
+function nextFromRecord(rec) {
+  return {
+    params: rec.params,
+    decodeTpsAvg: rec.decodeTpsAvg,
+    promptTpsAvg: rec.promptTpsAvg,
+    vramPeakMiB: rec.vramPeakMiB,
+    vramPct: rec.vramPct,
+    procMemMiB: rec.procMemMiB,
+  }
+}
+
+/** 兼容旧调用：/api/bench/history 历史上返回「按运行分组」的数组，现在换成记录（不再是分组）。 */
+export function benchHistory(modelName) {
+  return listRecords(modelName)
+}
+
+/** 兼容旧调用：删除一条记录（旧 GUI/脚本按文件名调的路径已不再使用）。 */
+export function deleteResult(file) {
+  const name = String(file ?? '')
+  if (!name || name.includes('/') || name.includes('\\') || name.includes('..')) return { ok: false, reason: '文件名不合法' }
+  const f = join(BENCH_DIR, name)
+  if (!existsSync(f)) return { ok: false, reason: '结果已不存在' }
+  rmSync(f)
+  return { ok: true, deleted: name }
+}
+
+/** 已测模型清单（GUI 顶部「已测 t/s」标注）：[{model, runs, lastTestedAt, bestDecodeTps}] */
 export function testedModels() {
-  const hist = benchHistory(null)
+  const recs = listRecords(null)
   const byModel = new Map()
-  for (const h of hist) {
-    const e = byModel.get(h.model) ?? { model: h.model, runs: 0, lastTestedAt: null, bestDecodeTps: null }
+  for (const r of recs) {
+    const e = byModel.get(r.model) ?? { model: r.model, runs: 0, lastTestedAt: null, bestDecodeTps: null }
     e.runs += 1
-    if (!e.lastTestedAt || String(h.startedAt) > String(e.lastTestedAt)) e.lastTestedAt = h.startedAt
-    for (const c of h.combos) if (c.decodeTpsAvg !== null && (e.bestDecodeTps === null || c.decodeTpsAvg > e.bestDecodeTps)) e.bestDecodeTps = c.decodeTpsAvg
-    byModel.set(h.model, e)
+    if (!e.lastTestedAt || String(r.testedAt) > String(e.lastTestedAt)) e.lastTestedAt = r.testedAt
+    if (r.decodeTpsAvg !== null && (e.bestDecodeTps === null || r.decodeTpsAvg > e.bestDecodeTps)) e.bestDecodeTps = r.decodeTpsAvg
+    byModel.set(r.model, e)
   }
   return [...byModel.values()]
 }

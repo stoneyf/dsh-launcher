@@ -613,7 +613,8 @@ step('⑭ 4.4 features start')
   const benchSrc = readFileSync(join(here, '..', 'server', 'bench.mjs'), 'utf8')
   ok(/params\.mtp === true/.test(benchSrc) && /--spec-type/.test(benchSrc) && /--spec-draft-model/.test(benchSrc),
     'bench 引擎按组合挂 MTP 草稿头')
-  ok(/mtps/.test(benchSrc) && /MTP 开/.test(benchSrc), 'bench 组合含 MTP 维度与标签')
+  ok(/MTP 开/.test(benchSrc) && /function currentCombo/.test(benchSrc),
+    'MTP 标签与 currentCombo（当前配置实测，5.2.0）都在')
   // 5.1.7：load-mode 必须真下发给 llama-server（原来只写标签、两组参数完全一样）
   ok(/export function buildLlamaArgs/.test(benchSrc) && /--load-mode', 'none'/.test(benchSrc),
     'bench 参数组装抽成 buildLlamaArgs 且真下发 --load-mode')
@@ -626,8 +627,22 @@ step('⑭ 4.4 features start')
   ok(!argsAuto.includes('--load-mode'), '默认加载 → 不传 --load-mode（走 llama.cpp 默认 mmap）')
   const argsMoe = benchArgOf({ cpuMoe: '5' })
   ok(argsMoe[argsMoe.indexOf('-ncmoe') + 1] === '5', 'cpuMoe 数字 → 传 -ncmoe N')
-  ok(/autoMoeLayers\(join\(DIRS\.models, modelName\)\)/.test(benchSrc), '详细模式把「自动」算出的层数也纳入组合（5.1.7）')
-  ok(/VRAM_SOFT_LIMIT = 0\.95/.test(benchSrc), '显存软线 95%（与 Auto 卸专家目标线一致，5.1.7）')
+  // 5.3.0：组合不写死——查表 + 按模型现算 + 实测闭环
+ok(/listRecords\(modelName\)/.test(benchSrc) && /查表/.test(benchSrc), '组合生成先查记录表（5.3.0）')
+ok(/probe\.moe_bytes/.test(benchSrc) && /baseLayers/.test(benchSrc), '按模型元数据算最少卸层（5.3.0）')
+ok(/r\.vramPct < 0\.92 \|\| r\.vramPct > 0\.98/.test(benchSrc) && /corrected/.test(benchSrc) && /线性拟合/.test(benchSrc), '实测显存不在 92~98% 时按线性拟合修正（5.3.1）')
+ok(/memAvailableMiB < 2048/.test(benchSrc), '可用内存 < 2GB 立即停（内存硬闸，5.3.0）')
+  // 5.4.10：记录表在首次加载完成前显示「读取中」，别闪「没有记录」的假信息
+  const appSrc5410 = readFileSync(join(here, '..', 'gui', 'app.js'), 'utf8')
+  ok(/benchLoaded/.test(appSrc5410) && appSrc5410.includes('正在读取测试记录'), '记录表首次加载前显示读取中（5.4.10）')
+  ok(/VRAM_SOFT_LIMIT = 0\.98/.test(benchSrc), 'bench 显存软线 98%（92~98% 是闭环目标区间，5.3.3）')
+  // 5.4.7：参数区「恢复实际参数」+「测试当前参数」
+  ok(/export function customCombo\(/.test(benchSrc) && /opts\.mode === 'custom'/.test(benchSrc), 'bench 支持 custom 单组（测界面选择的参数，5.4.7）')
+  const mainSrc547 = readFileSync(join(here, '..', 'server', 'main.mjs'), 'utf8')
+  ok(mainSrc547.includes('api\\/llm\\/actual') && mainSrc547.includes('actualLlmParams()'), '/api/llm/actual 路由 + actualLlmParams（恢复实际参数，5.4.7）')
+  ok(mainSrc547.includes('api\\/bench\\/run-custom') && mainSrc547.includes("mode: 'custom'"), '/api/bench/run-custom 路由（测试当前参数，5.4.7）')
+  ok(/export function actualLlmParams\(/.test(coreSrc0) && /runningLlmRun\(\)/.test(coreSrc0), 'core 导出 actualLlmParams（读实际运行参数，5.4.7）')
+  ok(/cpuMoe: moeApplied/.test(svcSrc0) && /mtp: router \? mtpEnabled\(\) : Boolean\(mtp\)/.test(svcSrc0), 'llm-run.json 记实际卸层/MTP（5.4.7/5.4.8）')
   // 5.1.4：资源监控模块接进状态接口
   const resmonSrc = readFileSync(join(here, '..', 'server', 'resmon.mjs'), 'utf8')
   ok(/export function getResMon/.test(resmonSrc) && /VRAM_CRIT_PCT/.test(resmonSrc), 'resmon 模块导出 getResMon 与阈值')
@@ -653,21 +668,36 @@ step('⑭ 4.4 features start')
     '模型级参数已从设置页移除（5.1.0 搬到模型页）')
   ok(/id="model-params"/.test(htmlSrc) && /id="mp-ctx"/.test(htmlSrc) && /id="mp-kv"/.test(htmlSrc) && /id="mp-moe"/.test(htmlSrc),
     '模型页有参数区（ctx/KV/MoE）')
-  ok(/id="bench-model"/.test(htmlSrc) && /id="bench-engine"/.test(htmlSrc) && /id="btn-bench-start"/.test(htmlSrc),
-    '模型页有参数测试面板（模型/引擎下拉 + 开始按钮）')
+  ok(/id="bench-model"/.test(htmlSrc) && /id="btn-bench-start"/.test(htmlSrc) && /id="bench-engine-label"/.test(htmlSrc) && !/id="bench-engine"/.test(htmlSrc),
+    '模型页有参数测试面板（模型下拉 + 引擎显示 + 开始按钮，引擎跟模型绑定 5.4.8）')
   // 5.1.1：卡片去掉、下拉置顶、模式改下拉带悬停介绍、额外参数下拉
   ok(!/id="installed-list"/.test(htmlSrc) && !/id="router-box"/.test(htmlSrc),
     '模型卡片网格与 router 行已移除（5.1.1 用户要求）')
-  ok(/id="bench-mode"/.test(htmlSrc) && /id="tip-simple"/.test(htmlSrc) && /id="tip-full"/.test(htmlSrc) && /id="tip-expert"/.test(htmlSrc),
-    '测试模式是下拉菜单且带三个方案的悬停介绍')
+  ok(!/id="bench-mode"/.test(htmlSrc) && !/id="tip-expert"/.test(htmlSrc) && !/id="be-summary"/.test(htmlSrc),
+    '测试模式下拉与专家面板已移除（5.2.0 只留详细测试）')
   ok(/id="mp-extra-preset"/.test(htmlSrc) && /value="custom"/.test(htmlSrc),
     '额外参数是下拉（常用项 + 自定义…）')
   // 5.1.4：用户要求去掉结果区自己的模型下拉（统一跟随顶部选中模型）
   ok(/id="bench-results"/.test(htmlSrc) && !/id="bench-tested-sel"/.test(htmlSrc),
     '测试结果区跟随顶部模型（5.1.4 去掉了结果区自己的下拉）')
+  // 5.2.1：测试结果 = 一个模型一张表（一条记录一行），勾选后可应用/删除
+  ok(/id="btn-bench-del"/.test(htmlSrc) && /id="btn-bench-apply-rec"/.test(htmlSrc) && /id="bench-records-count"/.test(htmlSrc),
+    '测试结果区有「应用选中参数 / 删除选中」（5.2.1 一个模型一张表）')
+  ok(!/id="bench-result-sel"/.test(htmlSrc) && /renderBenchRecordsTable/.test(appSrc) && /api\/bench\/records/.test(appSrc),
+    '结果区不再按「每次运行」切换，改成一张记录表（5.2.1）')
+  ok(/api\/bench\/measure-current/.test(appSrc) && /measure-current/.test(mainSrc0),
+    '改参数后 GUI 与后端都接了「实测当前资源占用」（5.2.0）')
+  ok(/export function deleteRecords/.test(benchSrc) && /bench\.deleteRecords/.test(mainSrc0) && /export function listRecords/.test(benchSrc),
+    '后端按记录存/删（每模型一个记录文件，5.2.1）')
+  // 本地插件只装在生产树里；发布仓库（launcher-dev）没有 data\profiles —— 没有就跳过这组
+  const tasksPath = join(here, '..', 'data', 'profiles', 'web', 'dsh-tasks', 'lib', 'index.js')
+  if (existsSync(tasksPath)) {
+    const tasksSrc = readFileSync(tasksPath, 'utf8')
+    ok(/current\?\.vramPeakMiB/.test(tasksSrc) && /launcherVram\b/.test(tasksSrc),
+      'dsh-tasks 门禁优先读实测 current 值（5.2.0「插件直接读这个数」）')
+  }
   // 5.1.4：MTP 开关 + 上下文上限可自定义 + 资源告警横幅
   ok(/id="mp-mtp"/.test(htmlSrc) && /id="mp-ctx-custom"/.test(htmlSrc), '模型页有 MTP 开关与自定义上下文上限输入')
-  ok(/id="be-mtp-on"/.test(htmlSrc) && /id="be-mtp-off"/.test(htmlSrc), '专家模式有 MTP 开/关勾选')
   ok(/id="resmon-banner"/.test(htmlSrc) && /resmonBanner|renderResMonBanner/.test(appSrc), 'GUI 有显存/内存告警横幅')
   // 5.1.5：MoE 下拉要有「自动」档（用户要求）
   ok(/const autoBase = autoMoeLayers\(modelArg\)/.test(coreSrc0), 'bump 从实际生效值起算（否则 +1 会被 auto 值吃掉、来回重启不收敛）')

@@ -12,7 +12,7 @@ import { spawnSync } from 'node:child_process'
 import { createRequire } from 'node:module'
 import net from 'node:net'
 
-export const LAUNCHER_VERSION = '5.1.9'
+export const LAUNCHER_VERSION = '5.4.10'
 
 const serverDir = dirname(fileURLToPath(import.meta.url))
 /** 根目录：默认取 server 上一级；DSH_LAUNCHER_ROOT 可覆盖（与传给 dsh 进程的同名变量一致，便于测试与外部发现）。 */
@@ -737,7 +737,15 @@ export function buildLlmPreset() {
     try { prev = JSON.parse(readFileSync(estFile, 'utf8')) } catch { /* 首次生成 */ }
     const fresh = perModelVram()
     for (const k of Object.keys(prev)) {
-      if (!(k in fresh) && k.startsWith('strata:')) fresh[k] = prev[k]
+      // 5.2.0 修：perModelVram() 只认 bench 字段，**不认识 bench.mjs 写的 current**
+      // （当前配置实测峰值）。这里原来整份覆盖 → 每次「应用参数/恢复本地模型」都会把
+      // 刚测出来的 current 抹掉，插件门禁只能退回公式值（实测 2026-12-08 17:56：bench 测完
+      // 1 秒后 restore 就把它清了）。凡是 prev 里有 current 的键，原样带过来。
+      if (!(k in fresh)) {
+        if (k.startsWith('strata:')) fresh[k] = prev[k]
+        continue
+      }
+      if (prev[k]?.current) fresh[k].current = prev[k].current
     }
     writeFileSync(estFile, JSON.stringify(fresh, null, 2) + '\n', { encoding: 'utf8' })
   } catch { /* 写不出来不影响 preset 本身 */ }
@@ -1142,4 +1150,28 @@ export function backupDirs(baseDir) {
       .map(e => e.name)
       .sort()
   } catch { return [] }
+}
+
+/** 5.4.7：界面「恢复实际参数」用——返回**正在执行**的那套参数。
+ *  口径与 effectiveCtx 一致：服务在跑就以 logs\llm-run.json（真实启动参数）为准，
+ *  没跑才退回 config（此时"实际"=下次启动会用的值）。 */
+export function actualLlmParams() {
+  const cfg = readConfig()
+  const run = runningLlmRun()
+  const confEngine = String(cfg.LLM_ENGINE ?? '').trim().toLowerCase() === 'strata' ? 'strata' : 'llamacpp'
+  const engine = (run && run.engine === 'strata') || (!run && confEngine === 'strata') ? 'strata' : 'llamacpp'
+  const base = (p) => String(p ?? '').split(/[\\/]/).pop()
+  // router 模式下 alias/modelPath 是 null（服务扫整个 models\ 目录）→ 退到配置里的当前模型
+  const model = String(run?.alias ?? base(run?.modelPath) ?? '').trim() ||
+    (engine === 'strata' ? String(cfg.STRATA_MODEL ?? '').trim() : base(cfg.LLM_MODEL))
+  return {
+    running: Boolean(run),
+    engine,
+    model: model || '',
+    ctx: Number(run?.ctx) > 0 ? Number(run.ctx) : null,
+    kvQuant: String(run?.kvQuant ?? cfg.LLM_KV_QUANT ?? '').trim(),
+    cpuMoe: String(run?.cpuMoe ?? cfg.LLM_CPU_MOE ?? '').trim(),
+    mtp: run && !run.router ? run.mtp !== false : String(cfg.LLM_MTP ?? '1').trim() !== '0',
+    extraArgs: String(run?.extraArgs ?? cfg.LLM_EXTRA_ARGS ?? '').trim(),
+  }
 }

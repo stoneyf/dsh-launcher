@@ -316,10 +316,17 @@ export async function startLlm() {
   // 命令行优先级高于 preset.ini，会把逐模型的 `n-cpu-moe` 全部覆盖掉。实测事故：preset 写 24 层、
   // 实际进程只有 `-ncmoe 1`（全局值取自当前 LLM_MODEL 的 auto 结果），显存仍 99.5% 爆掉，
   // 表现成「MoE 自动卸内存没起作用」。逐模型节已由 buildLlmPreset 写好，这里只管单模型模式。
+  // 5.4.7：把实际卸层数记下来（「恢复实际参数」要显示"真正在跑的"，不是配置里写的 auto）
+  let moeApplied = ''
   if (!router) {
     const moeEff = effectiveCpuMoe(modelPath())
-    if (moeEff.mode === 'all') args.push('-cmoe')
-    else if (moeEff.mode === 'layers' && moeEff.layers > 0) args.push('-ncmoe', String(moeEff.layers))
+    if (moeEff.mode === 'all') { args.push('-cmoe'); moeApplied = 'all' }
+    else if (moeEff.mode === 'layers' && moeEff.layers > 0) {
+      args.push('-ncmoe', String(moeEff.layers))
+      moeApplied = String(moeEff.layers)
+    }
+  } else {
+    moeApplied = String(cfg.LLM_CPU_MOE ?? '').trim()
   }
   // 额外参数（config\launcher.env 的 LLM_EXTRA_ARGS，空格分隔）。
   // 用于关掉推理模型的思考链等：见 core.mjs CONFIG_DEFAULTS 里的说明。
@@ -348,11 +355,17 @@ export async function startLlm() {
   // 避免「配置改了但模型没重启」时向 Harness 声明一个服务器给不了的窗口（会直接把本地会话卡死）。
   writeLlmRun({
     pid: proc.pid,
+    engine: 'llamacpp',
     ctx,
     alias: router ? null : modelId(),
     modelPath: router ? null : model,
     router,
     kvQuant: String(cfg.LLM_KV_QUANT ?? '').trim() || 'f16',
+    // 5.4.7：实际生效的卸层数 / MTP / 额外参数（界面「恢复实际参数」直接读这几项）
+    cpuMoe: moeApplied,
+    mtp: router ? mtpEnabled() : Boolean(mtp),
+    extraArgs: String(cfg.LLM_EXTRA_ARGS ?? '').trim(),
+    ctxCap: String(cfg.LLM_CTX_CAP ?? '').trim(),
     startedAt: new Date().toISOString(),
   })
   try {

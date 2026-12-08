@@ -395,6 +395,17 @@ function renderResBars() {
 
 // ---------- 5.1.1 模型下拉（卡片已去掉，选模型只看这里） ----------
 let paramsModel = null   // 当前选中模型的 gguf 文件名
+let modelPickedByUser = false // 用户手动选过模型后，默认值不再自动纠正（5.2.1）
+
+/** 5.4.8：引擎由模型决定——strata: 前缀走 Strata，其余走 llama.cpp。 */
+function engineForModel(name) {
+  return String(name ?? '').startsWith('strata:') ? 'strata' : 'llamacpp'
+}
+
+/** 引擎 id → 中文/英文显示名（用后端给的 label，取不到就兜底）。 */
+function engineLabelOf(id) {
+  return benchEngines.find(e => e.id === id)?.label ?? (id === 'strata' ? 'Strata' : 'llama.cpp')
+}
 
 function renderModelSelect() {
   const sel = $('#bench-model')
@@ -405,7 +416,6 @@ function renderModelSelect() {
   const models = status?.models ?? []
   const strataNames = benchSupport.filter(x => x.name.startsWith('strata:')).map(x => x.name)
   const all = [...models.map(m => m.name), ...strataNames]
-  const prev = paramsModel ?? sel.value
   sel.innerHTML = all.length
     ? all.map(name => {
         // 【5.1.1 修】tested 接口的 model 带 .gguf 后缀，统一去后缀比对
@@ -419,8 +429,18 @@ function renderModelSelect() {
         return `<option value="${esc(name)}">${esc(label)} · ${tag}${mtpTag}</option>`
       }).join('')
     : '<option value="">（models 目录为空，请先导入 GGUF）</option>'
-  // 保持上次选择；否则默认第一个
-  if (prev && [...sel.options].some(o => o.value === prev)) sel.value = prev
+  // 保持上次选择；否则默认第一个**非 Strata** 的模型。
+  // 5.2.0：首次渲染时 status.models 还没拉回来，下拉里只有 strata:* 条目 → 会被默认选中，
+  // 而参数区的引擎写着「llama.cpp（默认）」，界面自相矛盾；Strata 模型让用户自己选。
+  const prev = paramsModel ?? sel.value
+  const hasGguf = [...sel.options].some(o => o.value && !o.value.startsWith('strata:'))
+  let want = prev && [...sel.options].some(o => o.value === prev) ? prev : ''
+  // 用户没手动选过、当前又是 strata 条目、而且已经有 GGUF 可选 → 纠正成第一个 GGUF
+  if (!modelPickedByUser && hasGguf && (!want || want.startsWith('strata:'))) {
+    want = [...sel.options].map(o => o.value).find(v => v && !v.startsWith('strata:')) ?? want
+  }
+  if (!want) want = sel.options[0]?.value ?? ''
+  if (want) sel.value = want
   paramsModel = sel.value || null
   syncModelSelection()
 }
@@ -430,10 +450,11 @@ function syncModelSelection() {
   const name = $('#bench-model')?.value ?? null
   paramsModel = name
   renderModelParams()
-  renderBenchResults()   // 结果区下拉默认跟随顶部选中模型
+  renderBenchRecordsTable()   // 5.2.1：结果区跟随顶部选中模型（一个模型一张表）
   const target = $('#bench-target-note')
   if (target) {
-    const eng = benchEngines.find(e => e.id === ($('#bench-engine')?.value ?? 'llamacpp'))
+    const engId = engineForModel(name)
+    const eng = { id: engId, label: engineLabelOf(engId) }
     const shown = name?.startsWith('strata:') ? name.slice('strata:'.length) : ggufBase(name)
     target.textContent = name && eng ? `按 ${eng.label} + ${shown} 执行` : '按上方选定的引擎 + 模型执行'
   }
@@ -456,10 +477,15 @@ function renderModelParams() {
     ? `Strata · ${paramsModel.slice('strata:'.length)}`
     : ggufBase(m.name)
   $('#mp-title').textContent = `${base} 参数`
+  // 5.4.8：引擎只显示、不选——由所选模型决定
+  // 5.4.9：只保留顶部「引擎与模型」那一处显示（用户：推理引擎有两个地方显示，重复了去掉一个）
   // ctx 下拉（5.1.6）：常用档位按 K 显示 + 实测档位 + 自定义手填
   const id = m.name.replace(/\.gguf$/i, '')
   // 【5.1.1 修】历史 JSON 的 model 带 .gguf 后缀，统一去后缀比对
-  const hist = benchHistoryCache.find(h => (h.model ?? '').replace(/\.gguf$/i, '') === id)
+  const mine = benchRecords.filter(rec => (rec.model ?? '').replace(/\.gguf$/i, '') === id)
+  const hist = mine.length
+    ? { combos: mine.map(rec => ({ params: rec.params, decodeTpsAvg: rec.decodeTpsAvg, vramPct: rec.vramPct, label: rec.label })), recommend: mine.find(rec => rec.recommended) ?? null }
+    : null
   // 常用档位（token 数 → 显示成 K）
   const COMMON_CTX = [32768, 65536, 131072, 196608, 262144, 327680, 393216, 524288]
   const ctxOptions = []
@@ -520,24 +546,6 @@ function renderModelParams() {
     : '常用档位（K 为单位）；选「自定义…」可手填任意 token 数'
   $('#mp-kv').value = String(cfg.LLM_KV_QUANT ?? '')
   $('#mp-moe').value = String(cfg.LLM_CPU_MOE ?? '')
-  // 5.1.9：推理引擎下拉 + Strata 模型下拉（选 Strata 才显示模型列表）
-  const engSel = $('#mp-engine')
-  if (engSel) {
-    const cur = String(cfg.LLM_ENGINE ?? '').trim().toLowerCase() === 'strata' ? 'strata' : ''
-    engSel.value = cur
-    const strata = status?.engine ?? {}
-    const ms = $('#mp-strata-model')
-    if (ms) {
-      const list = strata.strataModels ?? []
-      ms.innerHTML = list.length
-        ? list.map(m => `<option value="${esc(m.id)}"${m.id === String(cfg.STRATA_MODEL ?? '') ? ' selected' : ''}>${esc(m.id)}</option>`).join('')
-        : '<option value="">（Strata 未装模型）</option>'
-      ms.style.display = cur === 'strata' ? '' : 'none'
-    }
-    if (cur === 'strata' && strata.strataInstalled === false) {
-      engSel.value = ''
-    }
-  }
   // 5.1.4：MTP 开关（配置缺省视为开）
   const mtpSel = $('#mp-mtp')
   if (mtpSel) mtpSel.value = String(cfg.LLM_MTP ?? '1').trim() === '0' ? '0' : '1'
@@ -573,24 +581,107 @@ async function applyModelParams() {
     LLM_CPU_MOE: $('#mp-moe').value,
     LLM_MTP: $('#mp-mtp')?.value ?? '1',
     LLM_EXTRA_ARGS: readExtraArgs(),
-    // 5.1.9：推理引擎（'' = llama.cpp / 'strata' = Strata）+ Strata 用哪个模型
-    LLM_ENGINE: $('#mp-engine')?.value ?? '',
-    STRATA_MODEL: $('#mp-strata-model')?.value ?? '',
+    // 5.4.8：引擎与 Strata 模型都由所选模型推导（strata:<id> → Strata + 那个 id）
+    LLM_ENGINE: engineForModel($('#bench-model')?.value || paramsModel) === 'strata' ? 'strata' : '',
+    STRATA_MODEL: String(($('#bench-model')?.value || paramsModel || '')).startsWith('strata:')
+      ? String($('#bench-model')?.value || paramsModel).slice('strata:'.length) : '',
   }
   const msg = $('#mp-msg')
   try {
     msg.textContent = '保存中……'; msg.className = 'msg'
     await api('PUT', '/api/config', body)
     await refreshStatus()
-    msg.textContent = '已保存，正在重启本地模型……'; msg.className = 'msg'
+    // 5.2.0：改完参数就**实测**资源占用（单组测试当前配置）——本地模型测试期间暂停、
+    // 测完自动恢复；结果保存为「当前」测试结果，dsh-tasks 门禁直接读这个实测数。
+    const model = $('#bench-model')?.value
+    if (!model) { msg.textContent = '已保存（未选模型，跳过实测）'; msg.className = 'msg ok'; return }
+    msg.textContent = '已保存，正在实测资源占用……'; msg.className = 'msg'
     try {
-      await api('POST', '/api/services/llm/restart')
-      msg.textContent = '已应用 ✓'; msg.className = 'msg ok'
+      // 引擎以**所选模型**为准：strata: 开头的引用只能由 Strata 起（llama.cpp 会判「非 GGUF」）。
+      // 其余情况取参数区的引擎下拉；「llama.cpp（默认）」的 value 是空串，必须用 || 兜（?? 兜不住空串）。
+      const engine = engineForModel(model)
+      await api('POST', '/api/bench/measure-current', { model, engine })
+      $('#bench-progress')?.classList.remove('hidden')
+      $('#btn-bench-stop')?.classList.remove('hidden')
+      const bs = $('#btn-bench-start'); if (bs) bs.disabled = true
+      $('#bench-progress-label').textContent = '实测当前配置……'
+      msg.textContent = '实测中……（本地模型暂停，测完自动恢复）'; msg.className = 'msg'
     } catch (e) {
-      msg.textContent = `配置已保存，但重启失败：${e.message}`; msg.className = 'msg err'
+      msg.textContent = `已保存，但实测未启动：${e.message}`; msg.className = 'msg err'
     }
   } catch (e) {
     msg.textContent = `保存失败：${e.message}`; msg.className = 'msg err'
+  }
+}
+
+/** 5.4.7：「恢复实际参数」——把控件填成**正在执行**的那套（不重启、不改配置）。 */
+async function restoreActualParams() {
+  const msg = $('#mp-msg')
+  try {
+    const a = await api('GET', '/api/llm/actual')
+    // 5.4.8：引擎不在这里选（由模型决定），只把「实际在跑的是哪个引擎」提示出来
+    const cs = $('#mp-ctx'), custom = $('#mp-ctx-custom')
+    if (cs && a.ctx) {
+      const v = String(a.ctx)
+      if ([...cs.options].some(o => o.value === v)) { cs.value = v; if (custom) custom.style.display = 'none' }
+      else { cs.value = 'custom'; if (custom) { custom.value = v; custom.style.display = '' } }
+    }
+    const kv = $('#mp-kv')
+    if (kv) kv.value = ['q8_0', 'q5_0', 'q4_0'].includes(a.kvQuant) ? a.kvQuant : (a.kvQuant === 'int8' ? 'q8_0' : '')
+    const moe = $('#mp-moe')
+    if (moe) moe.value = [...moe.options].some(o => o.value === String(a.cpuMoe ?? '')) ? String(a.cpuMoe ?? '') : ''
+    const mtp = $('#mp-mtp')
+    if (mtp) mtp.value = a.mtp ? '1' : '0'
+    const preset = $('#mp-extra-preset'), extra = $('#mp-extra')
+    const ex = String(a.extraArgs ?? '').trim()
+    if (preset && extra) {
+      const hit = [...preset.options].find(o => o.value && o.value === ex)
+      if (!ex || hit) { preset.value = hit ? ex : ''; extra.style.display = 'none'; extra.value = '' }
+      else { preset.value = 'custom'; extra.value = ex; extra.style.display = '' }
+    }
+    if (msg) {
+      msg.textContent = a.running ? '已恢复为实际参数（正在运行的那套，未重启）' : '本地模型未运行，已填入配置里的参数'
+      msg.className = 'msg ok'
+    }
+  } catch (e) {
+    if (msg) { msg.textContent = `读取实际参数失败：${e.message}`; msg.className = 'msg err' }
+  }
+}
+
+/** 5.4.7：「测试当前参数」——按界面当下选择的组合跑一组，结果追加到测试结果表（不改配置）。 */
+async function testSelectedParams() {
+  const msg = $('#mp-msg')
+  const model = $('#bench-model')?.value || paramsModel
+  if (!model) { notice('请先选一个模型', true); return }
+  const engine = engineForModel(model)
+  const ctxSel = $('#mp-ctx')?.value ?? ''
+  let ctx = ctxSel === 'custom' ? Number($('#mp-ctx-custom')?.value) || 0 : Number(ctxSel) || 0
+  if (!ctx) {
+    // 「自动」→ 用模型页按显存公式算出的 ctx（界面显示的就是这个数）
+    const m = (status?.models ?? []).find(x => x.name === model)
+    ctx = Number(m?.ctx) || 0
+  }
+  if (!ctx) ctx = 32768
+  const moeSel = $('#mp-moe')?.value || ''
+  try {
+    await api('POST', '/api/bench/run-custom', {
+      model, engine,
+      params: {
+        ctx,
+        kvQuant: $('#mp-kv')?.value || '',
+        // 「自动」在单组测试里没有实测依据 → 按不卸层测（记录里的说明会写清楚）
+        cpuMoe: moeSel === 'auto' ? '' : moeSel,
+        mtp: ($('#mp-mtp')?.value ?? '1') !== '0',
+        extraArgs: readExtraArgs(),
+      },
+    })
+    $('#bench-progress')?.classList.remove('hidden')
+    $('#btn-bench-stop')?.classList.remove('hidden')
+    const bs = $('#btn-bench-start'); if (bs) bs.disabled = true
+    $('#bench-progress-label').textContent = '测试当前选择的参数……'
+    if (msg) { msg.textContent = '正在测当前选择的参数……（本地模型暂停，测完自动恢复）'; msg.className = 'msg' }
+  } catch (e) {
+    if (msg) { msg.textContent = `测试启动失败：${e.message}`; msg.className = 'msg err' }
   }
 }
 
@@ -598,8 +689,9 @@ async function applyModelParams() {
 let benchEngines = []
 let benchSupport = []
 let benchTestedCache = []
-let benchHistoryCache = []
-let benchMode = 'simple'
+let benchLoaded = false          // 5.4.10：记录表首次拉取是否已回来（没回来别显示"没有记录"）
+let benchRecords = []            // 5.2.1：全部测试记录（一条测试 = 一行）
+let benchSelectedRecordId = null // 结果表里选中的那条记录 id（单选）
 let benchEventsBound = false
 
 async function loadBenchData() {
@@ -614,65 +706,43 @@ async function loadBenchData() {
     benchTestedCache = tested ?? []
     renderBenchControls()
     loadBenchResults()   // 拉全部历史 → 结果区下拉与表格
-  } catch { /* 后端没起全就跳过 */ }
+    applyBenchDeepLink() // 5.4.4：URL 带 ?engine=strata&model=... 时预选
+  } catch (e) { notice(`bench 数据加载失败：${e.message}`, true) }
+}
+
+/** 5.4.4：深链接预选——URL 里 ?engine=<id>&model=<name> 时直接选中，方便定位到某个组合测试。 */
+let deepLinkApplied = false
+function applyBenchDeepLink() {
+  if (deepLinkApplied) return
+  deepLinkApplied = true
+  const q = new URLSearchParams(location.search)
+  // 5.4.8：引擎由模型决定，深链接只需要定位模型
+  const mdl = q.get('model')
+  if (mdl) {
+    const ms = $('#bench-model')
+    if (ms && [...ms.options].some(o => o.value === mdl)) { ms.value = mdl; modelPickedByUser = true; syncModelSelection() }
+  }
 }
 
 function renderBenchControls() {
-  // 引擎下拉：未安装置灰
-  const esel = $('#bench-engine')
-  if (esel) {
-    const cur = esel.value || 'llamacpp'
-    esel.innerHTML = benchEngines.map(e =>
-      `<option value="${esc(e.id)}"${e.installed ? '' : ' disabled'}${e.id === cur ? ' selected' : ''}>${esc(e.label)}（${e.installed ? '已安装' : '未安装'}）</option>`
-    ).join('')
+  // 5.4.8：引擎不再单独选——跟着模型自动决定，这里只显示结果
+  const elab = $('#bench-engine-label')
+  if (elab) {
+    const eid = engineForModel($('#bench-model')?.value || paramsModel)
+    elab.textContent = engineLabelOf(eid)
   }
   // 模型下拉由 renderModelSelect() 统一渲染（5.1.1 起顶部下拉就是唯一入口），
   // 引擎切换只更新「是否支持」标注与禁用态。
   renderModelSelect()
-  // 测试模式说明（tooltip 由 CSS hover 控制，这里只管专家面板展开）
-  onBenchModeChange()
   syncModelSelection()
-}
-
-function onBenchModeChange() {
-  const sel = $('#bench-mode')
-  benchMode = sel?.value ?? 'simple'
-  $('#bench-desc-simple')?.classList.toggle('hidden', benchMode !== 'simple')
-  $('#bench-desc-full')?.classList.toggle('hidden', benchMode !== 'full')
-  $('#bench-expert')?.classList.toggle('hidden', benchMode !== 'expert')
-  if (benchMode === 'expert') updateExpertSummary()
-}
-
-function benchExpertPayload() {
-  const pick = (id, val) => $(id)?.checked ? val : null
-  const loadModes = [pick('#be-lm-none', 'none'), pick('#be-lm-default', '')].filter(v => v !== null)
-  const kvQuants = [pick('#be-kv-q8', 'q8_0'), pick('#be-kv-q5', 'q5_0'), pick('#be-kv-f16', 'f16')].filter(v => v !== null)
-  const cpuMoes = [pick('#be-cm-0', ''), pick('#be-cm-2', '2'), pick('#be-cm-4', '4'), pick('#be-cm-6', '6')].filter(v => v !== null)
-  // 5.1.4：MTP 也是组合维度（开/关）
-  const mtps = [pick('#be-mtp-off', false), pick('#be-mtp-on', true)].filter(v => v !== null)
-  return {
-    loadModes, kvQuants, cpuMoes, mtps,
-    ctx: Number($('#be-ctx')?.value) || 0,
-    extraArgs: $('#be-extra')?.value.trim() ?? '',
-  }
-}
-
-function updateExpertSummary() {
-  const el = $('#be-summary')
-  if (!el) return
-  const p = benchExpertPayload()
-  const mtpDims = p.mtps.length || 1
-  const n = Math.max(1, p.loadModes.length) * Math.max(1, p.kvQuants.length) * Math.max(1, p.cpuMoes.length) * mtpDims
-  const mins = Math.ceil(n * 2)
-  el.textContent = `将测试 ${n} 个组合，预计约 ${mins} 分钟`
 }
 
 async function startBenchTest() {
   const model = $('#bench-model')?.value
-  const engine = $('#bench-engine')?.value ?? 'llamacpp'
+  const engine = engineForModel(model)
   if (!model) { notice('请先选一个模型', true); return }
-  const payload = { model, engine, mode: benchMode }
-  if (benchMode === 'expert') payload.expert = benchExpertPayload()
+  // 5.2.0：只剩详细测试（简单/专家模式已按用户要求去掉）
+  const payload = { model, engine, mode: 'full' }
   try {
     await api('POST', '/api/bench/start', payload)
     $('#bench-progress').classList.remove('hidden')
@@ -713,14 +783,33 @@ function bindBenchEvents() {
       $('#bench-progress').classList.add('hidden')
       $('#btn-bench-stop').classList.add('hidden')
       $('#btn-bench-start').disabled = false
-      notice(`测试完成：${evt.results} 组结果已保存${evt.recommend ? `，推荐「${evt.recommend.label}」` : ''}`)
+      if (evt.mode === 'custom') {
+        const msg = $('#mp-msg')
+        if (msg) {
+          if (evt.results > 0) { msg.textContent = '当前选择的参数已测完 ✓ · 结果已加到下方测试结果表'; msg.className = 'msg ok' }
+          else { msg.textContent = '这组参数没测出结果（看上方提示里的失败原因）'; msg.className = 'msg err' }
+        }
+      } else if (evt.mode === 'current') {
+        // 5.2.0：改参数后的实测完成 → 提示写在参数区，新结果自动成为「当前」
+        const msg = $('#mp-msg')
+        if (msg) {
+          if (evt.results > 0) { msg.textContent = '实测完成 ✓ · 已保存为当前结果（插件门禁直接读这个数）'; msg.className = 'msg ok' }
+          else { msg.textContent = '实测没有测出结果（看上方提示里的失败原因）'; msg.className = 'msg err' }
+        }
+        benchSelectedRecordId = null
+      } else {
+        notice(`测试完成：${evt.results} 组结果已保存${evt.recommend ? `，推荐「${evt.recommend.label}」` : ''}`)
+      }
       loadBenchData()
       refreshStatus()
     } else if (evt.type === 'error') {
       $('#bench-progress').classList.add('hidden')
       $('#btn-bench-stop').classList.add('hidden')
       $('#btn-bench-start').disabled = false
-      notice(`测试出错：${evt.error}`, true)
+      if (evt.mode === 'current') {
+        const msg = $('#mp-msg')
+        if (msg) { msg.textContent = `实测失败：${evt.error}`; msg.className = 'msg err' }
+      } else notice(`测试出错：${evt.error}`, true)
     } else if (evt.type === 'stopped') {
       $('#bench-progress').classList.add('hidden')
       $('#btn-bench-stop').classList.add('hidden')
@@ -729,82 +818,169 @@ function bindBenchEvents() {
       loadBenchData()
     }
   })
+  // 5.2.1：结果区 = 一个模型一张表；勾选一条后可「应用选中参数」或「删除选中」
+  $('#btn-bench-del')?.addEventListener('click', deleteSelectedRecords)
+  $('#btn-bench-apply-rec')?.addEventListener('click', applySelectedRecord)
 }
 
-async function loadBenchResults(modelName) {
+/** 选中记录（单选）后两个按钮的可用态 + 行高亮。 */
+function syncRecordButtons() {
+  const has = benchSelectedRecordId !== null
+  const del = $('#btn-bench-del'); if (del) del.disabled = !has
+  const ap = $('#btn-bench-apply-rec'); if (ap) ap.disabled = !has
+}
+
+async function loadBenchResults() {
   const box = $('#bench-results')
   if (!box) return
   try {
-    // 5.1.1：一次拉全部历史（模型不多），渲染时按顶部选中模型过滤
-    const hist = await api('GET', '/api/bench/history')
-    benchHistoryCache = hist ?? []
-    renderBenchResults()
-  } catch { box.innerHTML = '<div class="notice error">读取测试记录失败</div>' }
+    benchRecords = await api('GET', '/api/bench/records') ?? []
+    benchLoaded = true
+    renderBenchRecordsTable()
+  } catch (e) {
+    const c = $('#bench-records-count'); if (c) c.textContent = `读取失败：${e.message}`
+    box.innerHTML = '<div class="notice error">读取测试记录失败</div>'
+  }
 }
 
-function renderBenchResults() {
+/** 顶部选中模型对应的记录（新→旧；后端已排好序）。 */
+function recordsForSelectedModel() {
+  const model = paramsModel ?? ''
+  if (!model) return []
+  return benchRecords.filter(r => (r.model ?? '') === model)
+}
+
+/** 一组参数拼成一行文字（引擎另用 chip 显示）。 */
+function recordParamsText(r) {
+  const c = r.params ?? {}
+  if (c.strata === true) {
+    const parts = [`ctx ${Math.round((c.ctx ?? 0) / 1024)}K`, c.kvQuant === 'f16' ? 'KV fp16' : 'KV int8']
+    if (c.mtp === true) parts.push('MTP 开')
+    return parts.join(' · ')
+  }
+  const parts = [`ctx ${Math.round((c.ctx ?? 0) / 1024)}K`, c.kvQuant || 'f16']
+  parts.push(c.cpuMoe ? `ncmoe ${c.cpuMoe === 'all' ? '全部' : c.cpuMoe}` : '不卸层')
+  parts.push(c.loadMode === 'none' ? 'load-mode none' : 'load-mode 默认')
+  if (c.mtp === true) parts.push('MTP 开')
+  // extraArgs 里常带 `--load-mode none`（跟着 load-mode 一起存的），别重复显示
+  if (c.extraArgs && !/^--load-mode\s+\S+$/.test(String(c.extraArgs).trim())) parts.push(c.extraArgs)
+  return parts.join(' · ')
+}
+
+/** 5.2.1：结果表——一个模型一张表，一条测试一行。单选后可应用/删除。 */
+function renderBenchRecordsTable() {
   const box = $('#bench-results')
   if (!box) return
-  // 5.1.4：结果区不再有自己的模型下拉（用户要求去掉），一律跟随顶部选中的模型。
-  // 【5.1.1 修】结果 JSON 里 model 带 .gguf 后缀，paramsModel 也带——统一按去后缀比对。
-  const model = paramsModel?.replace(/\.gguf$/i, '') ?? ''
-  const hist = benchHistoryCache.filter(h => (h.model ?? '').replace(/\.gguf$/i, '') === model)
-  if (!hist.length) {
-    box.innerHTML = `<div class="notice">${model ? '该模型还没有测试记录。' : '还没有测试记录。'}选模型点「开始测试」。</div>`
+  const cnt = $('#bench-records-count')
+  const rowsData = recordsForSelectedModel()
+
+  // 5.4.10：记录还没拉回来时显示"读取中"，避免闪出"该模型还没有测试记录"这种假信息
+  if (!benchLoaded && !(benchRecords || []).length) {
+    box.innerHTML = '<div class="notice">正在读取测试记录……</div>'
+    if (cnt) cnt.textContent = '读取中…'
+    benchSelectedRecordId = null
+    syncRecordButtons()
     return
   }
-  const h = hist[0]   // 最近一次
-  const rows = h.combos.map(c => {
-    const isBest = c.label === h.recommend?.label
-    const warn = (c.flags ?? []).includes('vram-over')
-    const cls = isBest ? 'best' : (warn ? 'warn' : '')
-    const verdict = isBest ? '<span class="ok">★ 推荐</span>' : warn ? '<span class="mid">超92%不推荐</span>' : (c.flags ?? []).includes('pagefile-heavy') ? '<span class="mid">硬盘压力大</span>' : ''
+  if (!paramsModel) {
+    box.innerHTML = '<div class="notice">先在上方选一个模型。</div>'
+    if (cnt) cnt.textContent = '共 0 条'
+    benchSelectedRecordId = null
+    syncRecordButtons()
+    return
+  }
+  if (!rowsData.length) {
+    box.innerHTML = '<div class="notice">该模型还没有测试记录。改参数点「应用」会自动测一条。</div>'
+    if (cnt) cnt.textContent = '共 0 条'
+    benchSelectedRecordId = null
+    syncRecordButtons()
+    return
+  }
+  if (benchSelectedRecordId && !rowsData.some(r => r.id === benchSelectedRecordId)) benchSelectedRecordId = null
+  // 整张表只标一条「推荐」：没超显存线的里面解码最快的
+  const okRows = rowsData.filter(r => !(r.flags ?? []).includes('vram-over'))
+  const pool = okRows.length ? okRows : rowsData
+  const bestRow = [...pool].sort((a, b) => (b.decodeTpsAvg ?? 0) - (a.decodeTpsAvg ?? 0))[0]
+  const bestId = bestRow?.id ?? null
+  if (cnt) cnt.textContent = `共 ${rowsData.length} 条`
+  const rows = rowsData.map(r => {
+    const sel = r.id === benchSelectedRecordId
+    const warn = (r.flags ?? []).includes('vram-over')
+    const cls = [sel ? 'sel' : '', r.current ? 'cur' : '', warn ? 'warn' : ''].filter(Boolean).join(' ')
+    const eng = r.engine === 'strata' ? 'strata' : 'llama'
+    const engName = r.engine === 'strata' ? 'Strata' : 'llama.cpp'
+    const badges = [
+      r.current ? '<span class="rec-badge now">◆ 当前使用</span>' : '',
+      r.id === bestId ? '<span class="rec-badge rec">★ 推荐</span>' : '',
+      warn ? '<span class="bad" style="font-size:11px">超 98% 太满</span>' : (r.vramPct >= 0.92 && r.vramPct <= 0.98 ? '<span class="ok" style="font-size:11px">✓ 目标区间</span>' : ''),
+    ].join('')
     return `<tr class="${cls}">
-      <td class="combo">${esc(c.label)}</td>
-      <td class="num${isBest ? ' ok' : ''}">${c.decodeTpsAvg ?? '—'}</td>
-      <td class="num">${c.promptTpsAvg ?? '—'}</td>
-      <td class="num${warn ? ' mid' : ''}">${c.vramPeakMiB ? `${(c.vramPeakMiB / 1024).toFixed(1)}GB` : '—'}</td>
-      <td class="num">${c.procMemMiB ? `${(c.procMemMiB / 1024).toFixed(1)}GB` : '—'}</td>
-      <td class="num${(c.pagefileGrowthGB ?? 0) > 4 ? ' mid' : ''}">${c.pagefileGrowthGB != null ? `+${c.pagefileGrowthGB}GB` : '—'}</td>
-      <td class="num">${verdict}</td>
+      <td class="pick"><input type="radio" name="bench-rec" value="${esc(r.id)}"${sel ? ' checked' : ''}></td>
+      <td class="combo"><span class="eng-chip ${eng}">${engName}</span>${esc(recordParamsText(r))}${badges}</td>
+      <td class="num${r.id === bestId ? ' ok' : ''}">${r.decodeTpsAvg ?? '—'}</td>
+      <td class="num">${r.promptTpsAvg ?? '—'}</td>
+      <td class="num${warn ? ' mid' : ''}">${r.vramPct != null ? `${(r.vramPct * 100).toFixed(0)}%` : '—'}</td>
+      <td class="num">${r.memUsedPct != null ? `${r.memUsedPct.toFixed(0)}%` : '—'}</td>
+      <td class="num">${r.longPrompt ? `${Math.round((r.longPrompt.promptTokens ?? 0) / 1024)}K：${r.longPrompt.promptTps ?? '—'}/${r.longPrompt.decodeTps ?? '—'}` : '—'}</td>
+      <td class="num">${r.params?.loadMode === 'none' ? '常驻' : 'mmap'}</td>
     </tr>`
   }).join('')
+  const best = bestRow
+  const foot = best
+    ? `<div class="bench-foot"><span class="mid">★ 推荐：</span><span class="form-hint">${esc(recordParamsText(best))}（${best.decodeTpsAvg ?? '—'} t/s）</span></div>`
+    : ''
   box.innerHTML = `
     <table class="bench-table">
-      <tr><th>参数组合</th><th>解码 t/s</th><th>预填充 t/s</th><th>显存峰值</th><th>内存</th><th>页面文件</th><th></th></tr>
+      <tr><th></th><th>参数组合</th><th>解码 t/s</th><th>预填充 t/s</th><th>长 prompt</th><th>显存%</th><th>内存%</th><th>加载方式</th></tr>
       ${rows}
     </table>
-    <div class="bench-foot">
-      <button class="btn btn-sm btn-primary" id="btn-bench-apply">应用推荐参数</button>
-      <button class="btn btn-sm" id="btn-bench-save-preset">存为预设</button>
-      <span class="form-hint">⚠ = 超 92% 显存线，能跑但不推荐 · 测试于 ${esc(new Date(h.startedAt).toLocaleString())}</span>
-    </div>`
-  $('#btn-bench-apply')?.addEventListener('click', async () => {
-    const rec = h.recommend
-    if (!rec) { notice('没有可应用的推荐', true); return }
-    try {
-      await api('PUT', '/api/config', {
-        LLM_CTX_CAP: String(rec.params.ctx ?? ''),
-        LLM_KV_QUANT: rec.params.kvQuant ?? '',
-        LLM_CPU_MOE: rec.params.cpuMoe ?? '',
-        LLM_MTP: rec.params.mtp === true ? '1' : '0',
-        LLM_EXTRA_ARGS: rec.params.extraArgs ?? '',
-      })
-      await refreshStatus()
-      notice(`已应用推荐参数「${rec.label}」，重启本地模型后生效`)
-      renderModelParams()
-    } catch (e) { notice(`应用失败：${e.message}`, true) }
+    ${foot}`
+  box.querySelectorAll('input[name="bench-rec"]').forEach(el => {
+    el.addEventListener('change', () => {
+      benchSelectedRecordId = el.value
+      box.querySelectorAll('tr').forEach(tr => tr.classList.remove('sel'))
+      el.closest('tr')?.classList.add('sel')
+      syncRecordButtons()
+    })
   })
-  $('#btn-bench-save-preset')?.addEventListener('click', async () => {
-    const name = prompt('给这组参数起个名：', `${ggufBase(model)} 推荐参数`)
-    if (!name) return
-    try {
-      await api('POST', '/api/bench/presets', { name, model, engine: h.engine, mode: h.mode, expert: h.recommend?.params ?? null })
-      notice(`预设「${name}」已保存`)
-    } catch (e) { notice(`保存失败：${e.message}`, true) }
-  })
+  syncRecordButtons()
 }
 
+/** 把选中记录的参数填进上方参数区（用户再点「应用并重启本地模型」才生效）。 */
+async function applySelectedRecord() {
+  const rec = benchRecords.find(r => r.id === benchSelectedRecordId)
+  if (!rec) return
+  const p = rec.params ?? {}
+  try {
+    await api('PUT', '/api/config', {
+      LLM_ENGINE: rec.engine === 'strata' ? 'strata' : '',
+      // 5.4.8：Strata 记录 → 同时把 Strata 模型名写回去
+      STRATA_MODEL: rec.engine === 'strata' ? String(rec.model ?? '').replace(/^strata:/, '') : '',
+      LLM_CTX_CAP: String(p.ctx ?? ''),
+      LLM_KV_QUANT: p.kvQuant ?? '',
+      LLM_CPU_MOE: p.cpuMoe ?? '',
+      LLM_MTP: p.mtp === true ? '1' : '0',
+      LLM_EXTRA_ARGS: p.extraArgs ?? '',
+    })
+    await refreshStatus()
+    renderModelParams()
+    const msg = $('#mp-msg')
+    if (msg) { msg.textContent = `已填入「${recordParamsText(rec)}」，点「应用并重启本地模型」生效`; msg.className = 'msg ok' }
+  } catch (e) { notice(`应用失败：${e.message}`, true) }
+}
+
+/** 删除选中的那条记录（同一模型一张表里的一行）。 */
+async function deleteSelectedRecords() {
+  if (!benchSelectedRecordId || !paramsModel) return
+  try {
+    const r = await api('POST', '/api/bench/records/delete', { model: paramsModel, ids: [benchSelectedRecordId] })
+    if (r?.ok === false) { notice(`删除失败：${r.reason ?? '未知原因'}`, true); return }
+    benchSelectedRecordId = null
+    await loadBenchResults()
+    refreshTestedCache()
+    renderModelParams()
+  } catch (e) { notice(`删除失败：${e.message}`, true) }
+}
 async function startDownload(url, dest, label) {
   try {
     const task = await api('POST', '/api/downloads', { url, dest, label })
@@ -1367,24 +1543,11 @@ function bindEvents() {
   })
   // 5.1.0 模型参数区
   $('#btn-mp-apply')?.addEventListener('click', applyModelParams)
-  // 5.1.9：切引擎时显示/隐藏 Strata 模型下拉
-  $('#mp-engine')?.addEventListener('change', () => {
-    const ms = $('#mp-strata-model')
-    if (ms) ms.style.display = $('#mp-engine').value === 'strata' ? '' : 'none'
-  })
-  $('#btn-mp-default')?.addEventListener('click', async () => {
-    try {
-      await api('PUT', '/api/config', { LLM_CTX_CAP: '', LLM_KV_QUANT: '', LLM_CPU_MOE: '', LLM_EXTRA_ARGS: '' })
-      await refreshStatus()
-      renderModelParams()
-      notice('已恢复默认参数')
-    } catch (e) { notice(`恢复失败：${e.message}`, true) }
-  })
-  // 5.1.1 参数测试面板：模式改下拉（hover 出介绍），模型/引擎在顶部
-  $('#bench-mode')?.addEventListener('change', onBenchModeChange)
-  $('#bench-model')?.addEventListener('change', syncModelSelection)
-  $('#bench-tested-sel')?.addEventListener('change', renderBenchResults)
-  $('#bench-engine')?.addEventListener('change', () => { renderBenchControls() })
+  // 5.4.7：按钮改成「恢复实际参数」——填成正在跑的那套，不再把配置清空成出厂默认
+  $('#btn-mp-default')?.addEventListener('click', restoreActualParams)
+  $('#btn-mp-test')?.addEventListener('click', testSelectedParams)
+  // 5.2.0：模型/引擎在顶部；测试模式下拉已去掉（只剩详细测试）
+  $('#bench-model')?.addEventListener('change', () => { modelPickedByUser = true; syncModelSelection() })
   // 5.1.6：上下文档位选「自定义…」时才显示手填框
   $('#mp-ctx')?.addEventListener('change', () => {
     const custom = $('#mp-ctx').value === 'custom'
@@ -1398,9 +1561,6 @@ function bindEvents() {
     const custom = $('#mp-extra-preset').value === 'custom'
     $('#mp-extra').style.display = custom ? '' : 'none'
     if (custom) $('#mp-extra').focus()
-  })
-  ;['#be-lm-none', '#be-lm-default', '#be-kv-q8', '#be-kv-q5', '#be-kv-f16', '#be-cm-0', '#be-cm-2', '#be-cm-4', '#be-cm-6', '#be-mtp-off', '#be-mtp-on', '#be-ctx'].forEach(id => {
-    $(id)?.addEventListener('change', updateExpertSummary)
   })
   $('#btn-bench-start')?.addEventListener('click', startBenchTest)
   $('#btn-bench-stop')?.addEventListener('click', async () => {

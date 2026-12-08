@@ -1,5 +1,5 @@
 {
-    "version":  "5.1.9",
-    "notes":  "5.1.9：推理引擎可切换（llama.cpp / Strata）。模型页选引擎→应用并重启，两者同一端口同一套 OpenAI /v1，dsh 零改动。顺带修：router 全局 -ncmoe 覆盖逐模型 preset（显存 99.5% 根因）、MTP 草稿头少算 1.9GB、bench 峰值重复当最坏情况、Strata 适配器漏 --data-dir/--ple q4、--no-tui 退出码 0 被误判失败。",
-    "url":  "https://github.com/stoneyf/dsh-launcher/releases/download/v5.1.9/launcher-v5.1.9.zip"
+    "version":  "5.4.10",
+    "notes":  "5.2.0~5.4.10 合并发布：结果表=一模型一张记录表（可应用/可删除）；参数组合按模型现算（查表→显存优先→MTP→内存/磁盘段→实测闭环 32%~98% 修正 + 二分重试）；长 prompt 回放（关 prompt cache）；Strata 引擎接入并支持 1M 上下文；参数区新增「恢复实际参数 / 测试当前参数」；推理引擎与模型绑定（去掉重复的引擎下拉）；修复快照占满 C 盘（保留策略）。",
+    "url":  "https://github.com/stoneyf/dsh-launcher/releases/download/v5.4.10/launcher-v5.4.10.zip"
 }

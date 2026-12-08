@@ -25,7 +25,7 @@ import {
   estimateVram, ctxForModel,
   bumpAutoMoeOverride, autoMoeLayers, moePerLayerMiB,
   isRouterMode,
-  llmEngine, strataInstalled, strataModelList,
+  llmEngine, strataInstalled, strataModelList, actualLlmParams,
 } from './core.mjs'
 import * as services from './services.mjs'
 import * as gpu from './gpu.mjs'
@@ -121,8 +121,10 @@ function listModels() {
         try { size = statSync(join(DIRS.models, name)).size } catch { /* 忽略 */ }
         let ctx = null
         try { ctx = ctxForModel(join(DIRS.models, name)) } catch { /* 忽略 */ }
-        const bench = benchMap?.[name.replace(/\.gguf$/i, '')]?.bench ?? null
-        return { name, size, active: active !== null && name.toLowerCase() === active, ctx: bench?.ctx ?? ctx, ctxSource: bench ? 'bench' : 'formula', bench }
+        const entry = benchMap?.[name.replace(/\.gguf$/i, '')] ?? null
+        // 5.2.0：current（改参数后的当前配置实测）> bench（详细测试推荐）> 公式
+        const measured = entry?.current ?? entry?.bench ?? null
+        return { name, size, active: active !== null && name.toLowerCase() === active, ctx: measured?.ctx ?? ctx, ctxSource: entry?.current ? 'current' : (entry?.bench ? 'bench' : 'formula'), bench: entry }
       })
       .sort((a, b) => a.name.localeCompare(b.name))
   } catch { /* 目录不存在 */ }
@@ -388,6 +390,8 @@ route('POST', /^\/api\/models\/import$/, async (req, res) => {
 
 // 4.4：router 多模型热切换（代理到 llama-server 的 /models 接口）。
 // 仅在 router 模式（LLM_ROUTER=1）且 llama 已启动时可用。
+// 5.4.7：「恢复实际参数」——返回正在执行的那套参数（服务没跑时退回配置值）。
+route('GET', /^\/api\/llm\/actual$/, (req, res) => sendJson(res, 200, actualLlmParams()))
 route('GET', /^\/api\/llm\/router\/models$/, async (req, res) => {
   try { sendJson(res, 200, { models: await services.routerModels() }) } catch (error) { sendError(res, 502, error.message) }
 })
@@ -419,12 +423,43 @@ route('GET', /^\/api\/bench\/history$/, (req, res) => {
   const q = new URL(req.url, 'http://127.0.0.1').searchParams
   sendJson(res, 200, bench.benchHistory(q.get('model') ?? ''))
 })
+// 5.2.1：测试记录（每模型一张表，一条测试 = 一行；可选择、可删除）
+route('GET', /^\/api\/bench\/records$/, (req, res) => {
+  const q = new URL(req.url, 'http://127.0.0.1').searchParams
+  sendJson(res, 200, bench.listRecords(q.get('model') || null))
+})
+route('POST', /^\/api\/bench\/records\/delete$/, async (req, res) => {
+  try {
+    const body = await readBody(req)
+    sendJson(res, 200, bench.deleteRecords(String(body.model ?? ''), body.ids ?? []))
+  } catch (error) { sendError(res, 400, error.message) }
+})
 route('GET', /^\/api\/bench\/tested$/, (req, res) => sendJson(res, 200, bench.testedModels()))
 route('POST', /^\/api\/bench\/start$/, async (req, res) => {
   try {
     const body = await readBody(req)
     sendJson(res, 202, await bench.startBench(body))
   } catch (error) { sendError(res, 400, error.message) }
+})
+// 5.2.0：「每次修改参数后都测试实际的资源使用」——单组实测当前配置（mode=current）。
+// 结果存 logs\bench + 写 vram-estimate.json 的 current 字段，dsh-tasks 门禁直接读它。
+route('POST', /^\/api\/bench\/measure-current$/, async (req, res) => {
+  try {
+    const body = await readBody(req)
+    sendJson(res, 202, await bench.startBench({ ...body, mode: 'current' }))
+  } catch (error) { sendError(res, 400, error.message) }
+})
+// 5.4.7：「测试当前参数」——按界面当下选择的那套参数只测一组，结果追加到记录表。
+// 与 measure-current 的区别：它测**正在生效的配置**（结果当门禁数），这里测**界面选的组合**（只入库）。
+route('POST', /^\/api\/bench\/run-custom$/, async (req, res) => {
+  try {
+    const body = await readBody(req)
+    sendJson(res, 202, await bench.startBench({ ...body, mode: 'custom' }))
+  } catch (error) { sendError(res, 400, error.message) }
+})
+// 5.2.0：测试结果可选择、可删除（GUI 结果区下拉 + 删除按钮）。
+route('DELETE', /^\/api\/bench\/results\/([^/]+)$/, (req, res, m) => {
+  sendJson(res, 200, bench.deleteResult(decodeURIComponent(m[1])))
 })
 route('POST', /^\/api\/bench\/stop$/, (req, res) => { bench.requestStop(); sendJson(res, 200, { stopping: true }) })
 route('GET', /^\/api\/bench\/presets$/, (req, res) => sendJson(res, 200, bench.listPresets()))
@@ -625,7 +660,12 @@ function serveStatic(res, pathname) {
     return sendError(res, 404, '页面不存在')
   }
   try {
-    res.writeHead(200, { 'Content-Type': MIME[extname(file).toLowerCase()] ?? 'application/octet-stream' })
+    // 5.2.1：GUI 是「改完刷新即生效」的零构建前端，必须禁掉浏览器缓存——
+    // 用 no-store 后改了 app.js/index.html 刷新就拿到新文件（曾经因为缓存跑着旧 app.js 排查半天）。
+    res.writeHead(200, {
+      'Content-Type': MIME[extname(file).toLowerCase()] ?? 'application/octet-stream',
+      'Cache-Control': 'no-store, must-revalidate',
+    })
     res.end(readFileSync(file))
   } catch {
     sendError(res, 500, '读取页面失败')

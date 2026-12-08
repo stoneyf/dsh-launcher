@@ -377,6 +377,20 @@ select.theme-select, .version-select {
 
 /* ---------- 5.1.0 测试结果表 ---------- */
 .bench-results { overflow-x: auto; }
+/* 5.2.1：结果表工具栏（一个模型一张表，勾选后应用/删除） */
+.bench-result-bar { display: flex; gap: 8px; align-items: center; margin: 6px 0 8px; }
+.bench-result-bar .count { font-size: var(--fs-sm); color: var(--text-dim); }
+.bench-result-bar .spacer { flex: 1; }
+.bench-table .pick { width: 28px; text-align: center; }
+.bench-table .pick input[type="radio"] { width: 15px; height: 15px; accent-color: var(--accent); cursor: pointer; }
+.bench-table tr.sel td { background: var(--accent-soft); }
+.bench-table tr.cur td:first-child { box-shadow: inset 2px 0 0 var(--green); }
+.bench-table .eng-chip { display: inline-block; margin-right: 6px; padding: 0 6px; border-radius: var(--radius-xs); font-size: 11px; font-family: var(--mono); vertical-align: 1px; }
+.bench-table .eng-chip.llama { background: rgba(79, 140, 255, .13); color: var(--accent-2); border: 1px solid var(--accent-line); }
+.bench-table .eng-chip.strata { background: rgba(160, 120, 255, .14); color: #c3aeff; border: 1px solid rgba(160, 120, 255, .32); }
+.bench-table .rec-badge { display: inline-block; margin-left: 6px; padding: 0 7px; border-radius: 99px; font-size: 11px; }
+.bench-table .rec-badge.now { background: var(--green-soft); color: var(--green); border: 1px solid rgba(63, 191, 111, .35); }
+.bench-table .rec-badge.rec { background: var(--yellow-soft); color: var(--yellow); border: 1px solid rgba(217, 168, 60, .35); }
 .bench-table { width: 100%; border-collapse: collapse; font-size: var(--fs-sm); background: var(--bg2); border: 1px solid var(--border); border-radius: var(--radius-lg); overflow: hidden; }
 .bench-table th { text-align: left; color: var(--text-dim); font-weight: 600; padding: 8px 12px; border-bottom: 1px solid var(--border); white-space: nowrap; }
 .bench-table td { padding: 8px 12px; border-bottom: 1px solid var(--border); }
@@ -490,3 +504,11 @@ select.theme-select, .version-select {
 }
 .conv-list { display: flex; flex-direction: column; gap: var(--gap-xs); max-height: 260px; overflow-y: auto; }
 .conv-row { padding: 6px 10px; font-size: var(--fs-sm); border-radius: var(--radius-sm); display: flex; align-items: center; gap: 10px; }
+
+/* 5.4.8：引擎只显示不选（由模型决定） */
+.eng-static {
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 7px 12px; border-radius: 8px;
+  border: 1px solid var(--line); background: var(--bg-2, rgba(255,255,255,.04));
+  font-size: 13px; font-weight: 600; color: var(--fg-2);
+}
