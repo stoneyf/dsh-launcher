@@ -7,7 +7,7 @@
  * 子孙（如 dsh 会话内的 agent 自己发起重启）也能完成整个流程。
  * 进度通过 serviceEvents（EventEmitter）广播，供 SSE 与 /api/status 查询。
  */
-import { spawn } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { createWriteStream, existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { EventEmitter } from 'node:events'
@@ -17,6 +17,7 @@ import {
   tcpPortBusy, freePortAfter, sleep, portHolderPids, waitPortFree, resolveCtx,
   isRouterMode, listGgufNames, writeLlmRun, clearLlmRun, runningLlmRun, buildLlmPreset,
   readProfileEntry,
+  llmEngine, strataInstalled, strataModelId, strataSplitId, STRATA_CMD, STRATA_HOME, STRATA_DATA,
 } from './core.mjs'
 import { runChecks, preflight, disablePlugins, quarantineBrokenSessions } from './preflight.mjs'
 
@@ -141,18 +142,23 @@ export async function llmStatus() {
   // 服务在跑时，模型/上下文一律以**实际启动记录**为准（配置可能已改但没重启模型）。
   // 4.4 之前这里读的是配置 → 状态页会显示一个根本没在跑的模型（2026-10-03 实际发生）。
   const run = running ? runningLlmRun() : null
+  // 5.1.9：Strata 的 `launch --no-tui` 交接后会退出，pid 校验让 runningLlmRun() 返回 null；
+  // 这时模型名/上下文直接取配置里的 Strata 模型，别让状态页显示空。
+  const isStrata = llmEngine() === 'strata'
+  const strataM = isStrata ? strataModelId() : null
   return {
     running,
     pid: holder,
     host: cfg.LLM_HOST,
     port: Number(cfg.LLM_PORT),
-    model: run?.alias ?? modelId(),
-    modelFile: run?.modelPath ?? modelPath(),
-    mmproj: mmprojFor(run?.modelPath ?? modelPath()),
+    engine: isStrata ? 'strata' : 'llamacpp',
+    model: run?.alias ?? (isStrata ? (strataM?.id ?? null) : modelId()),
+    modelFile: run?.modelPath ?? (isStrata ? null : modelPath()),
+    mmproj: isStrata ? null : mmprojFor(run?.modelPath ?? modelPath()),
     endpoint: `${llmBaseUrl()}/v1`,
     health,
-    router: run?.router ?? isRouterMode(),
-    ctx: run?.ctx ?? null,      // 实际生效的上下文（null = 不是启动器起的，未知）
+    router: isStrata ? false : (run?.router ?? isRouterMode()),
+    ctx: run?.ctx ?? (isStrata ? resolveCtx() : null),      // 实际生效的上下文（null = 不是启动器起的，未知）
     ctxPending: resolveCtx(),   // 按当前配置「将会」用的上下文（重启模型才生效）
   }
 }
@@ -241,6 +247,8 @@ export async function startLlm() {
   selfHeal('llm')
   if (state.llm?.running) throw new Error('本地大模型已在运行。')
   const cfg = readConfig()
+  // 5.1.9：选了 Strata 就用 Strata 起本地模型（同一个 LLM_PORT、同一套 OpenAI /v1）。
+  if (llmEngine() === 'strata') return startLlmStrata(cfg)
   const exe = join(DIRS.llm, 'llama-server.exe')
   if (!existsSync(exe)) throw new Error(`llama-server.exe 不存在（${exe}）。请先运行 setup.bat。`)
   const model = modelPath()
@@ -304,9 +312,15 @@ export async function startLlm() {
   if (kvq) args.push('-ctk', kvq, '-ctv', kvq, '-fa', 'on')
   // 4.4：MoE 专家层放内存（为将来的 MoE 模型预留）。
   // 5.1.5：'auto' 由 effectiveCpuMoe 折算成具体层数（显存超 95% 时自动卸专家层）。
-  const moeEff = effectiveCpuMoe(modelPath())
-  if (moeEff.mode === 'all') args.push('-cmoe')
-  else if (moeEff.mode === 'layers' && moeEff.layers > 0) args.push('-ncmoe', String(moeEff.layers))
+  // **5.1.8 修（2026-12-08 实测）**：router 模式**绝对不能**给全局 -ncmoe —— 与上面的 -c 同一个坑：
+  // 命令行优先级高于 preset.ini，会把逐模型的 `n-cpu-moe` 全部覆盖掉。实测事故：preset 写 24 层、
+  // 实际进程只有 `-ncmoe 1`（全局值取自当前 LLM_MODEL 的 auto 结果），显存仍 99.5% 爆掉，
+  // 表现成「MoE 自动卸内存没起作用」。逐模型节已由 buildLlmPreset 写好，这里只管单模型模式。
+  if (!router) {
+    const moeEff = effectiveCpuMoe(modelPath())
+    if (moeEff.mode === 'all') args.push('-cmoe')
+    else if (moeEff.mode === 'layers' && moeEff.layers > 0) args.push('-ncmoe', String(moeEff.layers))
+  }
   // 额外参数（config\launcher.env 的 LLM_EXTRA_ARGS，空格分隔）。
   // 用于关掉推理模型的思考链等：见 core.mjs CONFIG_DEFAULTS 里的说明。
   const extraArgs = String(cfg.LLM_EXTRA_ARGS ?? '').trim()
@@ -350,10 +364,80 @@ export async function startLlm() {
   return llmStatus()
 }
 
+/** 5.1.9：用 Strata 起本地模型（Ctrl 用户要求「推理引擎选那个就可以用那个」）。
+ *  Strata 与 llama-server 的区别：
+ *   - `strata launch --no-tui` 在服务就绪后**自己退 0**、服务留在后台 → 不能用子进程存活判状态，
+ *     统一用端口 + /v1/models 判（llmStatus 已经是这么做的）。
+ *   - 同一 preset 只允许一个实例，重启必须带 `--restart`。
+ *   - 模型不在 models\ 里，走 `--model <尺寸> --family <家族> --data-dir <目录>`。 */
+async function startLlmStrata(cfg) {
+  if (!strataInstalled()) throw new Error('Strata 未安装（找不到 control\\bin\\strata.cmd）。')
+  const model = strataModelId()
+  if (!model) throw new Error('Strata 里没有可用模型（先运行 strata launch 装一个，或改 STRATA_MODEL）。')
+  const split = strataSplitId(model.id)
+  if (!split) throw new Error(`认不出 Strata 模型 id：${model.id}`)
+  if (await tcpPortBusy(cfg.LLM_HOST, Number(cfg.LLM_PORT))) {
+    if ((await httpStatus(`${llmBaseUrl()}/v1/models`, 1500)) === 200) {
+      throw new Error(`本地大模型已在运行（端口 ${cfg.LLM_PORT} 健康检查通过）。想换配置请用「重启本地模型」。`)
+    }
+    throw new Error(`端口 ${cfg.LLM_PORT} 已被占用。请修改 config\\launcher.env 的 LLM_PORT。`)
+  }
+  syncSettings()
+  const ctx = resolveCtx()
+  const args = [
+    'launch', '--model', split.size, '--family', split.family,
+    '--data-dir', STRATA_DATA,
+    '--context', String(ctx),
+    '--port', String(cfg.LLM_PORT),
+    '--ple', 'q4',              // 固定 Q4 表：Q8 要另下 21.7GB，且启动会卡在下载
+    // 5.1.9：MTP 草稿层先关掉——不传的话 Strata 默认要下 ~1GB 的 draft 层，
+    // 首次启动会卡在下载上（实测 160s 显存没动静）。要加速时下载好再开。
+    '--mtp', mtpEnabled() ? 'on' : 'off',
+    '--restart',                // 同 preset 只允许一个实例
+    '--no-tui', '--yes', '--vision', 'off',
+  ]
+  const proc = spawn(STRATA_CMD, args, {
+    cwd: STRATA_HOME, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, shell: true,
+  })
+  proc.stdout.pipe(openLog('llm.out.log'))
+  proc.stderr.pipe(openLog('llm.err.log'))
+  proc.on('exit', () => { /* exit 0 = 交接完成，服务在后台；状态靠端口判 */ })
+  state.llm = { running: true, proc }
+  writePid('llm', proc.pid)
+  writeLlmRun({
+    pid: proc.pid,
+    ctx,
+    alias: model.id,
+    modelPath: null,
+    router: false,
+    kvQuant: 'int8',
+    engine: 'strata',
+    startedAt: new Date().toISOString(),
+  })
+  try {
+    await waitLlmReady(300)     // 冷启动约 35s；240s 给足余量
+  } catch (error) {
+    await stopLlm()
+    throw error
+  }
+  // 就绪后再写一次启动记录：Strata 的 launch 进程退出时可能已把记录清掉（实测 0 字节）
+  writeLlmRun({
+    pid: proc.pid, ctx, alias: model.id, modelPath: null, router: false,
+    kvQuant: 'int8', engine: 'strata', startedAt: new Date().toISOString(),
+  })
+  return llmStatus()
+}
+
 export async function stopLlm() {
   selfHeal('llm')
   const cfg = readConfig()
   const pid = readPid('llm')
+  // 5.1.9：Strata 起的实例要用它自己的停止入口（python 套 python，杀 cmd 树停不掉里层）
+  if (llmEngine() === 'strata') {
+    try {
+      spawnSync(STRATA_CMD, ['launch', '--stop'], { cwd: STRATA_HOME, encoding: 'utf8', timeout: 60000, windowsHide: true, shell: true })
+    } catch { /* 落回杀进程 */ }
+  }
   if (pid) await killProcessTree(pid)
   // 清掉绕过启动器启动、pid 文件失效但仍占着端口的孤儿进程
   await killPortHolders(Number(cfg.LLM_PORT), pid).catch(() => 0)

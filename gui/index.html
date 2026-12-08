@@ -200,6 +200,15 @@
         <div class="section-title"><span id="mp-title">模型参数</span> <span class="section-note">改完点「应用」，重启本地模型生效</span></div>
         <div class="mp-grid">
           <div class="mp-field">
+            <label>推理引擎</label>
+            <select id="mp-engine">
+              <option value="">llama.cpp（默认）</option>
+              <option value="strata">Strata</option>
+            </select>
+            <select id="mp-strata-model" style="margin-top:6px;display:none"></select>
+            <span class="form-hint">选 Strata 后本地模型由 Strata 启动（同一端口、同一套 /v1，dsh 无需改动）</span>
+          </div>
+          <div class="mp-field">
             <label>上下文上限 <span class="pill green" id="mp-ctx-pill" style="display:none"></span></label>
             <select id="mp-ctx"></select>
             <input type="number" id="mp-ctx-custom" min="2048" step="1024" placeholder="手填 token 数，如 262144" style="margin-top:6px;display:none">

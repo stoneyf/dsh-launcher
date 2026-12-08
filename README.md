@@ -4,6 +4,19 @@
 
 ## 更新日志
 
+### 5.1.9
+- **推理引擎可切换**（用户原话：「不应该是推理引擎选那个就可以用那个吗，要不加 Strata 的意义是什么？」）：模型页新增「推理引擎」下拉——选 llama.cpp 或 Strata，点「应用并重启本地模型」就按所选引擎起服务。两者都在同一个 `LLM_PORT` 提供 OpenAI 兼容 `/v1`，dsh 侧零改动。
+- Strata 走 `strata launch --model <尺寸> --family <家族> --data-dir <目录> --ple q4 --restart`；它的 `--no-tui` 在就绪后自己退 0、服务留后台，所以状态一律以端口 + `/v1/models` 判定（不再看子进程存活）。停止走 `strata launch --stop`。
+- 模型页的 Strata 模型下拉来自 `strata models list`；未装 Strata 时该选项不显示。
+- 顺带修掉本轮实测发现的 6 个问题：router 全局 `-ncmoe` 覆盖逐模型 preset（显存 99.5% 的根因）、MTP 草稿头少算 1.9GB、bench 峰值被重复当最坏情况、Strata 适配器漏 `--data-dir`/`--ple q4`、`--no-tui` 退出码 0 被误判失败。
+- selftest 228 条全绿。
+
+### 5.1.8
+- **参数测试新增 Strata 引擎适配器**：bench 的引擎下拉多一项「Strata」，用 `strata launch --model <尺寸> --family <家族>` 起服务测速（端口 8099，测完自动杀）。只认 Strata 官方发布的模型尺寸名（Ultra / Compact / Balanced / UD-Q* / UD-IQ* / IQ* / Q2_0 / Gyro-S/M / NVFP4 / SQ-* / GSQ-RCO-*），自定义 GGUF（如本机的 Uncensored-Q4_K_M）会被判「非 Strata 官方尺寸」——这是 Strata 0.2.28 的 fingerprint 机制决定的（按分片文件名+张量数+字节数精确匹配）。
+- Strata 的 KV 压缩映射到 `--kv`（q8_0 → 默认 int8，q4_0 → `--kv q4_0`）；MTP 开 → `--mtp on`，关 → `--mtp off`；测试时固定 `--vision off`（测的是文字速度）。
+- 测试跑分走 `/v1/chat/completions`（Strata 的 `/completion` 只有 hy4-flash 有）；timings 字段两家用同一套 llama.cpp 命名，指标口径不变。
+- `strataFamily()` / `buildStrataArgs()` 为纯函数，15 条单元断言全过；selftest 228 条全绿。
+
 ### 5.1.7
 - **修「参数测试里 load-mode 根本没生效」**（2026-12-06 实测发现）：`loadMode` 只写进了组合标签，从没传给 llama-server，于是「load-mode none」和「默认加载」实际是同一组参数（简单模式实测 170 / 173 t/s、显存 29267 / 29220 MiB），既白跑一组，内存/页文件的对比也失真。现在参数组装抽成 `buildLlamaArgs()`，`none` 真传 `--load-mode none`（默认档不传 = llama.cpp 的 auto/mmap）。
 - **测试显存线 92% → 95%**：与「自动卸专家层」的目标线一致。原来 92% 比生产实际用的 93.9% 还严，会让 bench 把生产在用的配置判成「不推荐」。

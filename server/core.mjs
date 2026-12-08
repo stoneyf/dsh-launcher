@@ -12,7 +12,7 @@ import { spawnSync } from 'node:child_process'
 import { createRequire } from 'node:module'
 import net from 'node:net'
 
-export const LAUNCHER_VERSION = '5.1.7'
+export const LAUNCHER_VERSION = '5.1.9'
 
 const serverDir = dirname(fileURLToPath(import.meta.url))
 /** 根目录：默认取 server 上一级；DSH_LAUNCHER_ROOT 可覆盖（与传给 dsh 进程的同名变量一致，便于测试与外部发现）。 */
@@ -34,6 +34,57 @@ export const DIRS = {
 
 export const CONFIG_FILE = join(DIRS.config, 'launcher.env')
 export const SETTINGS_FILE = join(DIRS.data, 'settings.yaml')
+
+// ---------- Strata 推理引擎（5.1.9：作为「可切换的本地推理引擎」，不只在参数测试里用） ----------
+/** Strata 安装根目录（STRATA_HOME 可覆盖）。CLI 入口是 control\bin\strata.cmd。 */
+export const STRATA_HOME = process.env.STRATA_HOME
+  || join(process.env.LOCALAPPDATA || join(process.env.USERPROFILE ?? '', 'AppData', 'Local'), 'Programs', 'Strata')
+export const STRATA_CMD = join(STRATA_HOME, 'control', 'bin', 'strata.cmd')
+/** Strata 的模型数据目录（pack/PLE/视觉都在这），默认 D:\Strata-data。 */
+export const STRATA_DATA = process.env.STRATA_DATA || 'D:\\Strata-data'
+export function strataInstalled() { return existsSync(STRATA_CMD) }
+
+/** 已安装的 Strata 模型（`strata models list`）：[{id, state}]。state=present 才可用。 */
+export function strataModelList() {
+  if (!strataInstalled()) return []
+  try {
+    const r = spawnSync(STRATA_CMD, ['models', 'list'], { cwd: STRATA_HOME, encoding: 'utf8', timeout: 30000, windowsHide: true, shell: true })
+    const out = String(r.stdout ?? '') + String(r.stderr ?? '')
+    const rows = []
+    for (const line of out.split(/\r?\n/)) {
+      const m = line.match(/^(\S+)\s+(present|missing|partial)\b/i)
+      if (m) rows.push({ id: m[1], state: m[2].toLowerCase() })
+    }
+    return rows
+  } catch { return [] }
+}
+
+/** 模型 id → {family, size}：id 形如 `qwen4-35b-a3b-compact`（带家族前缀）。 */
+export function strataSplitId(id) {
+  const s = String(id ?? '').trim().toLowerCase()
+  if (!s) return null
+  const FAMILIES = ['qwen4-35b-a3b', 'inkling-2-mini', 'hy4-flash', 'ling-3.2-air', 'qwen36', 'coder', 'swift', 'unsloth', 'gyro', 'nvfp4', 'qwen']
+  for (const fam of FAMILIES) {                       // 长的先试，避免 qwen 抢掉 qwen4-35b-a3b
+    if (!s.startsWith(fam + '-')) continue
+    const rest = s.slice(fam.length + 1)
+    if (!rest) continue
+    return { family: fam, size: rest }
+  }
+  return null
+}
+
+/** 当前选的本地推理引擎：'strata' | 'llamacpp'。 */
+export function llmEngine() {
+  return String(readConfig().LLM_ENGINE ?? '').trim().toLowerCase() === 'strata' ? 'strata' : 'llamacpp'
+}
+
+/** Strata 下要跑哪个模型：配置的 STRATA_MODEL 优先，否则取第一个 present 的。 */
+export function strataModelId() {
+  const want = String(readConfig().STRATA_MODEL ?? '').trim()
+  const list = strataModelList().filter(m => m.state === 'present')
+  if (!list.length) return null
+  return list.find(m => m.id === want) ?? list[0]
+}
 
 /** js-yaml：复用 harness 自带的那份（与 dsh 解析 profile patch 用同一个库，避免行为差异）。
  *  启动器本体保持零第三方依赖——不装包，借 harness 的 node_modules。 */
@@ -84,6 +135,12 @@ export const CONFIG_DEFAULTS = {
   // 5.1.4：资源监控自动卸载。'1' = 显存连续吃紧时自动卸载 router 里已加载的模型；
   // ''/'0' = 只警告不动作（默认，避免误踢掉用户正在用的模型）。
   LLM_AUTO_UNLOAD: '',
+  // 5.1.9：本地推理引擎。'' / 'llamacpp' = llama.cpp（默认）；'strata' = 用 Strata 起本地模型。
+  // 两者都在同一个端口（LLM_PORT）提供 OpenAI 兼容 /v1，dsh 侧无需改动。用户要求：
+  // 「不应该是推理引擎选那个就可以用那个吗」——所以它是**运行时可切换**的，不只挂在参数测试里。
+  LLM_ENGINE: '',
+  // 5.1.9：Strata 下要跑的模型 id（如 qwen4-35b-a3b-compact）。留空 = 取第一个已装好的。
+  STRATA_MODEL: '',
   // 追加给 llama-server 的额外命令行参数（空格分隔）。默认留空 = 保持"思考"开启。
   // 历史：2026-09-24 这里曾是 '--reasoning off'，为修「DSH 端 llm-deepseek 按
   // thinking: disabled 构造请求、与回传的 reasoning_content 对不上（报
@@ -366,7 +423,12 @@ export function autoMoeLayers(modelArg) {
   let benchPeak = 0
   try {
     const m = JSON.parse(readFileSync(join(DIRS.models, 'vram-estimate.json'), 'utf8'))
-    benchPeak = Number(m?.[id]?.bench?.vramPeakMiB) || 0
+    const b = m?.[id]?.bench ?? null
+    // 【5.1.8 修·2026-12-08】bench 峰值只有「当时没卸专家层」时才代表最坏情况。
+    // 实测事故：记录是 cpuMoe='' 的 29009MiB，但生产在跑「卸 N 层 + MTP + mmproj」，
+    // 拿它当基准再叠 3GB 安全余量 = 在已卸层的现实上又算一遍最坏情况 → 越算越卸不收敛。
+    // 记录里带 cpuMoe 说明测的时候已经卸过层，这时只能信公式。
+    if (!String(b?.cpuMoe ?? '').trim()) benchPeak = Number(b?.vramPeakMiB) || 0
   } catch { /* 没有实测 */ }
   // 公式值：perModelVram 里 auto 视作不卸（cpuOffloadMiB 对 auto 返回 0），所以这里拿到的就是最坏情况
   let formulaTotal = 0
@@ -393,13 +455,19 @@ export function effectiveCpuMoe(modelArg) {
   return { mode: 'none', layers: 0 }
 }
 
-/** 某模型的 MTP 草稿头文件大小（MiB）；没有返回 0。
- *  草稿头加载后会占约 1.2~1.4GB 显存（2026-12-06 实测 22627 vs 21187 MiB），
- *  上下文公式必须把它算进模型占用，否则 ctx 算大会吃紧。 */
+/** 草稿头运行时的额外显存（含它自己的 KV/缓冲），实测约 1.9GB。 */
+const MTP_RUNTIME_MIB = 2000
+/** 某模型的 MTP 草稿头**实际占的显存**（MiB）；没有返回 0。
+ *  【5.1.8 修·2026-12-08 实测】不能只算文件大小：草稿层加载后还要占它自己的 KV 和执行缓冲。
+ *  实测 Qwen4-35B-A3B 在 384K ctx 下 MTP 开/关差 **2854MiB**（31863 vs 29009），
+ *  而草稿头文件只有 923MiB —— 少算的 ~1.9GB 正是显存爆掉的最后一根稻草。 */
 function mtpMiB(modelArg) {
   const p = mtpFor(modelArg)
   if (!p) return 0
-  try { return Math.round(statSync(p).size / 1048576) } catch { return 0 }
+  try {
+    const fileMiB = Math.round(statSync(p).size / 1048576)
+    return fileMiB + MTP_RUNTIME_MIB
+  } catch { return 0 }
 }
 export function llmBaseUrl() {
   const c = readConfig()
@@ -662,7 +730,16 @@ export function buildLlmPreset() {
   // 那边原来按 gguf 体积 × 1.12 + 2500 猜，对分片模型/CPU 专家卸载会差很多（Qwen4 估 31360、
   // 实测只要 30594，差 79MiB 就判成装不下、整轮走云端）。一个数字只有一处真相。
   try {
-    writeFileSync(join(DIRS.models, 'vram-estimate.json'), JSON.stringify(perModelVram(), null, 2) + '\n', { encoding: 'utf8' })
+    // 【5.1.8 修·2026-12-08】这里原来整份覆盖，会把 bench 写进去的 `strata:<id>` 实测记录抹掉
+    // （Strata 模型不在 models\ 里，perModelVram 遍历不到它）。保留这些非 gguf 的键。
+    const estFile = join(DIRS.models, 'vram-estimate.json')
+    let prev = {}
+    try { prev = JSON.parse(readFileSync(estFile, 'utf8')) } catch { /* 首次生成 */ }
+    const fresh = perModelVram()
+    for (const k of Object.keys(prev)) {
+      if (!(k in fresh) && k.startsWith('strata:')) fresh[k] = prev[k]
+    }
+    writeFileSync(estFile, JSON.stringify(fresh, null, 2) + '\n', { encoding: 'utf8' })
   } catch { /* 写不出来不影响 preset 本身 */ }
   return { file, models }
 }

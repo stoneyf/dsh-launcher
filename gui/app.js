@@ -399,18 +399,24 @@ let paramsModel = null   // 当前选中模型的 gguf 文件名
 function renderModelSelect() {
   const sel = $('#bench-model')
   if (!sel) return
+  // 5.1.8：下拉的模型集 = models\ 的 GGUF **并上** Strata 已装的模型（supportMatrix 里
+  // 名字带 `strata:` 前缀的那些）—— Strata 的模型在它自己的数据目录，不在 models\ 里，
+  // 不并进来就会出现「选 Strata 引擎 → 无模型可选」。
   const models = status?.models ?? []
+  const strataNames = benchSupport.filter(x => x.name.startsWith('strata:')).map(x => x.name)
+  const all = [...models.map(m => m.name), ...strataNames]
   const prev = paramsModel ?? sel.value
-  sel.innerHTML = models.length
-    ? models.map(m => {
+  sel.innerHTML = all.length
+    ? all.map(name => {
         // 【5.1.1 修】tested 接口的 model 带 .gguf 后缀，统一去后缀比对
-        const id = m.name.replace(/\.gguf$/i, '')
+        const id = name.replace(/\.gguf$/i, '')
         const t = benchTestedCache.find(x => (x.model ?? '').replace(/\.gguf$/i, '') === id)
         const tag = t?.bestDecodeTps ? `已测 ${t.bestDecodeTps} t/s` : '未测试'
         // 5.1.4：有匹配草稿头就标出来，方便知道哪些模型能开 MTP
-        const sup = benchSupport.find(x => x.name === m.name)
+        const sup = benchSupport.find(x => x.name === name)
         const mtpTag = sup?.mtp ? ' · MTP 可用' : ''
-        return `<option value="${esc(m.name)}">${esc(ggufBase(m.name))} · ${tag}${mtpTag}</option>`
+        const label = name.startsWith('strata:') ? `Strata · ${name.slice('strata:'.length)}` : ggufBase(name)
+        return `<option value="${esc(name)}">${esc(label)} · ${tag}${mtpTag}</option>`
       }).join('')
     : '<option value="">（models 目录为空，请先导入 GGUF）</option>'
   // 保持上次选择；否则默认第一个
@@ -428,7 +434,8 @@ function syncModelSelection() {
   const target = $('#bench-target-note')
   if (target) {
     const eng = benchEngines.find(e => e.id === ($('#bench-engine')?.value ?? 'llamacpp'))
-    target.textContent = name && eng ? `按 ${eng.label} + ${ggufBase(name)} 执行` : '按上方选定的引擎 + 模型执行'
+    const shown = name?.startsWith('strata:') ? name.slice('strata:'.length) : ggufBase(name)
+    target.textContent = name && eng ? `按 ${eng.label} + ${shown} 执行` : '按上方选定的引擎 + 模型执行'
   }
 }
 
@@ -436,10 +443,18 @@ function renderModelParams() {
   const box = $('#model-params')
   if (!box) return
   const models = status?.models ?? []
-  const m = models.find(x => x.name === paramsModel) ?? models[0]
+  // 5.1.8：下拉里可能有 `strata:<id>` 这种不在 models\ 的条目 → 造一个同形状的对象，
+  // 否则 find 落空会回落到 models[0]，参数区显示成别的模型。
+  let m = models.find(x => x.name === paramsModel)
+  if (!m && paramsModel?.startsWith('strata:')) {
+    m = { name: paramsModel, size: 0, active: false, ctx: null, ctxSource: null, bench: null }
+  }
+  m = m ?? models[0]
   if (!m) { box.classList.add('hidden'); return }
   box.classList.remove('hidden')
-  const base = ggufBase(m.name)
+  const base = paramsModel?.startsWith('strata:')
+    ? `Strata · ${paramsModel.slice('strata:'.length)}`
+    : ggufBase(m.name)
   $('#mp-title').textContent = `${base} 参数`
   // ctx 下拉（5.1.6）：常用档位按 K 显示 + 实测档位 + 自定义手填
   const id = m.name.replace(/\.gguf$/i, '')
@@ -505,6 +520,24 @@ function renderModelParams() {
     : '常用档位（K 为单位）；选「自定义…」可手填任意 token 数'
   $('#mp-kv').value = String(cfg.LLM_KV_QUANT ?? '')
   $('#mp-moe').value = String(cfg.LLM_CPU_MOE ?? '')
+  // 5.1.9：推理引擎下拉 + Strata 模型下拉（选 Strata 才显示模型列表）
+  const engSel = $('#mp-engine')
+  if (engSel) {
+    const cur = String(cfg.LLM_ENGINE ?? '').trim().toLowerCase() === 'strata' ? 'strata' : ''
+    engSel.value = cur
+    const strata = status?.engine ?? {}
+    const ms = $('#mp-strata-model')
+    if (ms) {
+      const list = strata.strataModels ?? []
+      ms.innerHTML = list.length
+        ? list.map(m => `<option value="${esc(m.id)}"${m.id === String(cfg.STRATA_MODEL ?? '') ? ' selected' : ''}>${esc(m.id)}</option>`).join('')
+        : '<option value="">（Strata 未装模型）</option>'
+      ms.style.display = cur === 'strata' ? '' : 'none'
+    }
+    if (cur === 'strata' && strata.strataInstalled === false) {
+      engSel.value = ''
+    }
+  }
   // 5.1.4：MTP 开关（配置缺省视为开）
   const mtpSel = $('#mp-mtp')
   if (mtpSel) mtpSel.value = String(cfg.LLM_MTP ?? '1').trim() === '0' ? '0' : '1'
@@ -540,6 +573,9 @@ async function applyModelParams() {
     LLM_CPU_MOE: $('#mp-moe').value,
     LLM_MTP: $('#mp-mtp')?.value ?? '1',
     LLM_EXTRA_ARGS: readExtraArgs(),
+    // 5.1.9：推理引擎（'' = llama.cpp / 'strata' = Strata）+ Strata 用哪个模型
+    LLM_ENGINE: $('#mp-engine')?.value ?? '',
+    STRATA_MODEL: $('#mp-strata-model')?.value ?? '',
   }
   const msg = $('#mp-msg')
   try {
@@ -1331,6 +1367,11 @@ function bindEvents() {
   })
   // 5.1.0 模型参数区
   $('#btn-mp-apply')?.addEventListener('click', applyModelParams)
+  // 5.1.9：切引擎时显示/隐藏 Strata 模型下拉
+  $('#mp-engine')?.addEventListener('change', () => {
+    const ms = $('#mp-strata-model')
+    if (ms) ms.style.display = $('#mp-engine').value === 'strata' ? '' : 'none'
+  })
   $('#btn-mp-default')?.addEventListener('click', async () => {
     try {
       await api('PUT', '/api/config', { LLM_CTX_CAP: '', LLM_KV_QUANT: '', LLM_CPU_MOE: '', LLM_EXTRA_ARGS: '' })

@@ -1,5 +1,5 @@
 {
-  "version": "5.1.7",
-  "notes": "5.1.7：修参数测试 load-mode 不生效（现在真传 --load-mode），显存软线 92%→95%，详细模式补测自动卸层层数；5.1.6：上下文上限改常用 K 档位（32K~512K）+ 自定义手填；5.1.5：MoE 专家卸内存支持「自动」（显存超 95% 自动卸够用的层数），并修 router 模式该配置完全不生效；5.1.4：参数测试支持 MTP、加 MTP 开关、上下文上限可自定义、显存/内存监控告警",
-  "url": "https://github.com/stoneyf/dsh-launcher/releases/download/v5.1.7/launcher-v5.1.7.zip"
+    "version":  "5.1.9",
+    "notes":  "5.1.9：推理引擎可切换（llama.cpp / Strata）。模型页选引擎→应用并重启，两者同一端口同一套 OpenAI /v1，dsh 零改动。顺带修：router 全局 -ncmoe 覆盖逐模型 preset（显存 99.5% 根因）、MTP 草稿头少算 1.9GB、bench 峰值重复当最坏情况、Strata 适配器漏 --data-dir/--ple q4、--no-tui 退出码 0 被误判失败。",
+    "url":  "https://github.com/stoneyf/dsh-launcher/releases/download/v5.1.9/launcher-v5.1.9.zip"
 }

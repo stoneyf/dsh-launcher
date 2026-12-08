@@ -25,6 +25,7 @@ import {
   estimateVram, ctxForModel,
   bumpAutoMoeOverride, autoMoeLayers, moePerLayerMiB,
   isRouterMode,
+  llmEngine, strataInstalled, strataModelList,
 } from './core.mjs'
 import * as services from './services.mjs'
 import * as gpu from './gpu.mjs'
@@ -233,6 +234,8 @@ route('GET', /^\/api\/status$/, async (req, res) => {
     vramEstimate,
     routerModels,
     models: listModels(),
+    // 5.1.9：推理引擎（llama.cpp / strata）与 Strata 已装模型，给模型页的引擎下拉用
+    engine: { current: llmEngine(), strataInstalled: strataInstalled(), strataModels: strataModelList().filter(m => m.state === 'present') },
     versions: { launcher: LAUNCHER_VERSION, ...versions.versionSummary() },
     ports: {
       llm: await tcpPortBusy(cfg.LLM_HOST, Number(cfg.LLM_PORT)),
