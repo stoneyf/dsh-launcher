@@ -404,6 +404,16 @@ function strataPle() {
   return v === 'q8' ? 'q8' : 'q4'
 }
 
+/** Strata 的下载源（5.4.27）。`STRATA_SOURCE` 写 modelscope（默认）/ hf-mirror / 留空=官方。
+ *  影响两件事：① 模型文件从哪下；② MTP 草稿层张量从哪抓（`mtp-inventory.json` 记着源，
+ *  两边不一致会让 Strata 重新读 28 个分片的 header，hf-mirror 慢时卡几分钟到几十分钟）。
+ *  实测 ModelScope 15~20MB/s、hf-mirror 0.3MB/s。 */
+function strataSource() {
+  const v = String(readConfig().STRATA_SOURCE ?? '').trim().toLowerCase()
+  if (v === 'hf-mirror' || v === 'huggingface') return ''
+  return 'modelscope'
+}
+
 /** 5.1.9：用 Strata 起本地模型（Ctrl 用户要求「推理引擎选那个就可以用那个」）。
  *  Strata 与 llama-server 的区别：
  *   - `strata launch --no-tui` 在服务就绪后**自己退 0**、服务留在后台 → 不能用子进程存活判状态，
@@ -434,7 +444,10 @@ async function startLlmStrata(cfg) {
     '--data-dir', STRATA_DATA,
     '--context', String(ctx),
     '--port', String(cfg.LLM_PORT),
-    '--ple', strataPle(),       // 5.4.24：STRATA_PLE=q8 可切 Q8_0 表（20.3GB，更准）；默认 q4
+    // 5.4.26：GGUF 构建（ud-* / gsq-*）的 PLE 是 shard2 的一部分，**不能传 --ple**——
+    // 传了 Strata 会去下 `Qwen4-35B-A3B-PLE-<档>.gguf`（20GB+），卡在 `Waiting for hf-mirror.com`。
+    // 只有 .strata 构建才用 --ple 选表。
+    ...(target.custom || /^(ud-|gsq-)/i.test(String(target.size ?? '')) ? [] : ['--ple', strataPle()]),
     // 5.1.9：MTP 草稿层先关掉——不传的话 Strata 默认要下 ~1GB 的 draft 层，
     // 首次启动会卡在下载上（实测 160s 显存没动静）。要加速时下载好再开。
     '--mtp', mtpEnabled() ? 'on' : 'off',
@@ -449,6 +462,11 @@ async function startLlmStrata(cfg) {
   ]
   const proc = spawn(STRATA_CMD, args, {
     cwd: STRATA_HOME, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, shell: true,
+    // 5.4.27：MTP 草稿层要从 BF16 checkpoint 抓张量（约 5.2GB，31 段 Range 请求）。
+    // `mtp-inventory.json` 里记着**下载源**（repo 全 URL），源不同 Strata 就认为「这份 inventory 不是本源的」
+    // → 重新读 28 个分片的 header 才能开始，hf-mirror 慢时会卡在 `Waiting for hf-mirror.com to answer`。
+    // 所以启动器也带同一个源（ModelScope 实测 15~20MB/s，hf-mirror 只有 0.3MB/s）。
+    env: { ...process.env, STRATA_SOURCE: strataSource() },
   })
   proc.stdout.pipe(openLog('llm.out.log'))
   proc.stderr.pipe(openLog('llm.err.log'))

@@ -4,6 +4,12 @@
 
 ## 更新日志
 
+### 5.4.30
+- **无审查模型接入 Auto**（用户 2026-12-09「现在这个模型是无审查的吗」→「看图」→「Auto没了」）：本地模型切到 Strata 自定义构建 `qwen4-35b-a3b-custom-qwen4-abliterated`（Qwen4-35B-A3B Balanced-abliterated `.strata`，21.08GB，1M 上下文、195 t/s、实测不拒答）。查表复用官方 GGUF 的 shard2（`per_layer_token_embd.weight`，IQ4_NL，正好是 PLE-Q4 档）硬链接成 `Qwen4-35B-A3B-PLE-Q4.gguf`，省 10.7GB 下载；分词器从官方 pack 拷进自定义包。
+- **修「Auto 没了」**：换模型后 dsh 必须重启——dsh-tasks 的配置是 dsh 启动时读的，内存里还是旧模型 id，Auto 的目录条目会消失；且 `agent-default-model` 被写死成具体本地模型而非 auto/auto。修法：改回 `provider: auto / model: auto` + 重启 dsh（会话自动恢复）。验证：下拉框「模型」子菜单出现「Auto（本地优先）」。
+- 已知限制：`.strata` 构建**看不了图**（`qwen4_family.py` 的 `STRATA_BUILD_FLAG_READY["vision"]=False`，已发布引擎收到 `--vision` 会 exit 2），要读图须切官方 GGUF `UD-Q4_K_XL`（有审查、64K）。
+- selftest 241/0。
+
 ### 5.4.24
 - **Strata PLE 查表档位可切 Q8**（用户 2026-12-09「下载更大的查表，替换原查表文件」）：`STRATA_PLE=q8` 用 `Qwen4-35B-A3B-PLE-Q8_0.gguf`（20.3GB，官方说明「更准」），默认仍是 q4（10.7GB）。Q8 表文件必须先在位，否则 Strata 启动报 missing 并 exit 6。
 - selftest、strata-edge 保持全绿。

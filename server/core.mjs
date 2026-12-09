@@ -12,7 +12,7 @@ import { spawnSync } from 'node:child_process'
 import { createRequire } from 'node:module'
 import net from 'node:net'
 
-export const LAUNCHER_VERSION = '5.4.24'
+export const LAUNCHER_VERSION = '5.4.30'
 
 const serverDir = dirname(fileURLToPath(import.meta.url))
 /** 根目录：默认取 server 上一级；DSH_LAUNCHER_ROOT 可覆盖（与传给 dsh 进程的同名变量一致，便于测试与外部发现）。 */
@@ -84,6 +84,88 @@ export function strataModelId() {
   const list = strataModelList().filter(m => m.state === 'present')
   if (!list.length) return null
   return list.find(m => m.id === want) ?? list[0]
+}
+
+/** 把本地模型的 compaction 预算写进 **dsh-base 的 cordis.patch.yml**（5.4.29）。
+ *  为什么不是 profile 的 patch：`compaction-basic` 在 dsh-base 里是**嵌套条目**（某个 bundle 的 children），
+ *  profile 顶层写 `- id: compaction-basic` 匹配不到它，配置被静默忽略。
+ *  而且实测发现**连 dsh-base 的 patch 也不被读**（顶层 config / modelPolicies 都无效），
+ *  所以真正的修复是改插件源码的默认值——见 patchCompactionDefault()。
+ *  这里保留写 patch 的动作（万一某个 dsh 版本读它），同时改源码默认值兜底。
+ *  默认 `headroomTokens` 是 65536（等于整个 64K 窗口），配上 maxTokens 就把窗口占满，
+ *  切换模型时上下文压缩没有压力预算 → `MODEL_SWITCH_COMPACTION_FAILED` → 用户看到的「无法切换本地模型」。
+ *  注意：这些都是 harness 的 npm 包文件，**升级 harness 会覆盖**——syncSettings 每次启动会重写。 */
+export function patchCompactionDefault() {
+  const targets = [
+    join(DIRS.harness, 'node_modules', '@deepseek-ai', 'dsh-compaction-basic', 'lib', 'index.js'),
+    join(DIRS.data, 'profiles', 'web', 'node_modules', '@deepseek-ai', 'dsh-compaction-basic', 'lib', 'index.js'),
+  ]
+  const old = 'const headroomTokens = config.headroomTokens ?? 65536;'
+  const neu = 'const headroomTokens = config.headroomTokens ?? 16384;'
+  for (const file of targets) {
+    try {
+      if (!existsSync(file)) continue
+      const text = readFileSync(file, 'utf8')
+      if (!text.includes(old)) continue
+      writeFileSync(file, text.replace(old, neu), 'utf8')
+    } catch { /* 只读安装：不阻塞启动 */ }
+  }
+}
+
+/** 把本地模型的 compaction 预算写进 **dsh-base 的 cordis.patch.yml**（5.4.29）。
+ *  为什么不是 profile 的 patch：`compaction-basic` 在 dsh-base 里是**嵌套条目**（某个 bundle 的 children），
+ *  profile 顶层写 `- id: compaction-basic` 匹配不到它，配置被静默忽略（踩过：maxTokens 生效、headroomTokens 没生效）。
+ *  默认 `headroomTokens` 是 65536（等于整个 64K 窗口），配上 maxTokens 就把窗口占满，
+ *  切换模型时上下文压缩没有压力预算 → `MODEL_SWITCH_COMPACTION_FAILED` → 用户看到的「无法切换本地模型」。
+ *  这里给每个本地模型写 headroomTokens 16384 + 窗口 1/8 的输出，给对话留足空间。
+ *  注意：dsh-base 是 harness 的 npm 包，**升级 harness 会覆盖**——升级后要重跑（selftest 有断言提醒）。 */
+export function patchHarnessCompactionBasic(localTargets = [], llamaTargets = []) {
+  try {
+    const file = join(DIRS.harness, 'node_modules', '@deepseek-ai', 'dsh-base', 'cordis.patch.yml')
+    if (!existsSync(file)) return
+    let text = readFileSync(file, 'utf8')
+    const policies = [
+      { provider: 'auto', model: 'auto', headroomTokens: 16384, maxTokens: 8192 },
+      ...localTargets.map(t => ({ provider: t.provider, model: t.model, headroomTokens: 16384, maxTokens: localMaxTokens(t.contextWindow) })),
+      ...llamaTargets.map(t => ({ provider: t.provider, model: t.model, headroomTokens: 16384, maxTokens: localMaxTokens(t.contextWindow) })),
+    ]
+    const yamlLines = ['      config:', '        headroomTokens: 16384', '        maxTokens: 8192']
+    const anchor = "    - id: compaction-basic\n      name: '@deepseek-ai/dsh-compaction-basic'\n"
+    const anchorWithConfig = "    - id: compaction-basic\n      name: '@deepseek-ai/dsh-compaction-basic'\n      config:\n"
+    if (text.includes(anchorWithConfig)) {
+      // 已有 config：整段替换 modelPolicies（找到下一个 4 空格缩进的兄弟条目为止）
+      const start = text.indexOf(anchorWithConfig)
+      const rest = text.slice(start + anchorWithConfig.length)
+      const m = rest.match(/\n    [#-]/)
+      const end = m ? start + anchorWithConfig.length + m.index : text.length
+      text = text.slice(0, start) + anchor + yamlLines.slice(0).join('\n') + '\n' + text.slice(end)
+    } else if (text.includes(anchor)) {
+      text = text.replace(anchor, anchor + yamlLines.join('\n') + '\n')
+    } else {
+      return
+    }
+    writeFileSync(file, text, 'utf8')
+  } catch { /* 写不进去（只读安装/权限）：不阻塞启动，用户仍可用云端模型 */ }
+}
+
+/** 本地模型在 Harness 里声明的 maxTokens（5.4.29）。窗口的 1/8，最少 2048、最多 8192。
+ *  背景：64K 窗口下如果 maxTokens 取满额（32768），加上 compaction 的 headroom（默认等于窗口）
+ *  会超出窗口本身，切换模型时压缩直接失败：
+ *  `reserves 32768 completion tokens and 65536 headroom tokens of its 65536-token context window`。
+ *  配套：profile 的 `dsh-compaction-basic` 里给本地模型写 headroomTokens 16384。 */
+export function localMaxTokens(ctx) {
+  const n = Math.floor(Number(ctx) / 8)
+  return Math.max(2048, Math.min(8192, n || 4096))
+}
+
+/** Strata 模型能不能看图（5.4.25）。判据是**构建类型**，不是引擎版本： *  - GGUF 构建（Unsloth 的 UD-* / ISTA 的 GSQ-*，`--model ud-q4_k_xl --family …`）跑在 strata.exe 上，
+ *    协议有 GENI、启动行带 `--vision`、侧车视觉塔真加载 → 能看图（2026-12-09 实测发图 200 答对）。
+ *  - `.strata` 构建（Compact/Balanced/Ultra 及 -custom- 自定义包）跑在 strata-q4-lite 上，协议只有 GEN，
+ *    视觉塔装了也用不上（issue #8036）→ 不能看图。 */
+export function strataModelReadsPictures(id) {
+  const split = strataSplitId(id)
+  if (!split) return false
+  return /^(ud-|gsq-)/i.test(split.size)
 }
 
 /** Strata 写运行配置的目录（`strata launch` 把 strata-<id>.json 落在这，不在 STRATA_HOME 下）。 */
@@ -965,17 +1047,15 @@ export function syncSettings() {
       api: 'openai-completions',
       baseURL: `http://${cfg.LLM_HOST}:${llmPort}/v1`,
       apiKeyEnv: 'LLM_API_KEY',
-      // 5.4.18：**暂时不声明** `input: [text, image]`——Strata 0.2.28 实测还不支持 Qwen4 看图：
-      //   官方 Compact 与这个自定义包一样，`launch --vision on` 都会被降级，
-      //   日志明说 `cannot read pictures yet, so pictures are off`，引擎命令行里也没有视觉塔参数；
-      //   真发图会 400 `this server was started without the vision encoder`。
-      //   声明成 image 会让 Harness 把图发给它 → 整轮失败（代码里早就记着这个坑）。
-      //   等 Strata 真支持了再把 strataVisionOn() 接回来。
-      models: [{
-        id: sm.id,
-        contextWindow: strataCtx,
-        maxTokens: resolveMaxTokens(strataCtx),
-      }],
+      // 5.4.25：**GGUF 构建能看图**（Strata 官方支持的 UD-* / GSQ-* GGUF 跑在 strata.exe 上，
+      //   启动行有 `--vision`、视觉塔真加载、实测发图 200 答对颜色）；`.strata` 构建仍不行
+      //   （q4-lite 协议没有 GENI，见 0mxezs7eb）。所以按模型类型决定要不要声明 image：
+      //   声明错代价很大——把图发给看不了的模型会整轮 UNSUPPORTED_CONTENT。
+      // 5.4.29：`maxTokens` 不能再取满额（32768）——64K 窗口下它 + compaction 的 headroom 会超过窗口，
+      //   切换模型时压缩直接失败（`reserves 32768 completion tokens and 65536 headroom tokens … leaving
+      //   no pressure budget`）。这里取窗口的 1/8（64K → 8192），给压缩留出空间。
+      ...(strataModelReadsPictures(sm.id) ? { models: [{ id: sm.id, contextWindow: strataCtx, maxTokens: localMaxTokens(strataCtx), input: ['text', 'image'] }] }
+        : { models: [{ id: sm.id, contextWindow: strataCtx, maxTokens: localMaxTokens(strataCtx) }] }),
     }
   }
   // 5.4.16：给「没在跑的那个引擎」的模型名加标记（用户 2026-12-09「没跑引擎对应的模型直接灰色」）。
@@ -1014,6 +1094,11 @@ export function syncSettings() {
   // 才补一个种子值 `auto/auto`；其余情况（已是 auto/auto、用户显式选的云端模型、
   // 指向一个确实存在的本地模型）一律原样保留、不覆盖。
   const entries = [{ id: 'llm-pi-ai', name: '@deepseek-ai/dsh-llm-pi-ai', config: piConfig }]
+  // 5.4.29：本地模型的 compaction 预算写在 **dsh-base 的 cordis.patch.yml**（`compaction-basic` 在那里是
+  //   **嵌套条目**，profile 顶层 patch 写同 id 匹配不上，配置会被静默忽略——踩过一次）。
+  //   这里不再往 profile 里塞 compaction 条目，改用 patchHarnessCompactionBasic() 直接补 dsh-base 那一份。
+  patchHarnessCompactionBasic(localStrata && sm ? [{ provider: 'local-strata', model: sm.id, contextWindow: Number(localStrata?.models?.[0]?.contextWindow) || ctx }] : [], llamaModels.map(m => ({ provider: 'local-llama', model: m.id, contextWindow: Number(m?.contextWindow) || ctx })))
+  patchCompactionDefault()
   const curDefault = readProfileEntry('agent-default-model')?.config
   const hasDefault = curDefault !== null && curDefault !== undefined
     && typeof curDefault.provider === 'string' && typeof curDefault.model === 'string'
@@ -1039,11 +1124,24 @@ export function syncSettings() {
     const wantProvider = localStrata ? 'local-strata' : 'local-llama'
     const poolFirst = Array.isArray(tLocal.pool) ? tLocal.pool[0]?.id : null
     const wantName = localStrata ? sm.id : (poolFirst ?? tLocal.name)
-    if (tLocal.provider !== wantProvider || tLocal.name !== wantName) {
+    // 5.4.28：**pool 也要跟着换**（用户 2026-12-09「无法切换本地模型」）。
+    //   dsh-tasks 用 pool[].id 去匹配服务器 `/v1/models` 自报的 id；换了模型（如 .strata → GGUF）后
+    //   池里还是旧 id（`Qwen4-35B-A3B-Uncensored-Q4_K_M`，已删）→ 匹配不上 → Auto 组没有本候选 → 切不过去。
+    //   只在「池里一个当前引擎的模型都没有」时整体替换（保留池里第一条的 tasks 列表），
+    //   用户自己维护的多模型池不动。
+    let newPool = tLocal.pool
+    const serverIds = localStrata ? [sm.id] : llamaModels.map(m => m.id)
+    const poolHasCurrent = Array.isArray(tLocal.pool) && tLocal.pool.some(p => serverIds.includes(String(p?.id ?? '')))
+    if (localStrata && !poolHasCurrent) {
+      const tasks = Array.isArray(tLocal.pool?.[0]?.tasks) ? tLocal.pool[0].tasks : ['default', 'long', 'quality', 'safety']
+      newPool = [{ id: sm.id, tasks, ...(strataModelReadsPictures(sm.id) ? { vision: true } : {}) }]
+    }
+    const poolChanged = JSON.stringify(newPool) !== JSON.stringify(tLocal.pool)
+    if (tLocal.provider !== wantProvider || tLocal.name !== wantName || poolChanged) {
       entries.push({
         id: 'dsh-tasks-yf',
         name: 'dsh-tasks-yf',
-        config: { ...tasksEntry.config, model: { ...tasksEntry.config.model, local: { ...tLocal, provider: wantProvider, name: wantName } } },
+        config: { ...tasksEntry.config, model: { ...tasksEntry.config.model, local: { ...tLocal, provider: wantProvider, name: wantName, pool: newPool } } },
       })
     }
   }
