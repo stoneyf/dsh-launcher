@@ -41,7 +41,7 @@ export const STRATA_HOME = process.env.STRATA_HOME
   || join(process.env.LOCALAPPDATA || join(process.env.USERPROFILE ?? '', 'AppData', 'Local'), 'Programs', 'Strata')
 export const STRATA_CMD = join(STRATA_HOME, 'control', 'bin', 'strata.cmd')
 /** Strata 的模型数据目录（pack/PLE/视觉都在这），默认 D:\Strata-data。 */
-export const STRATA_DATA = process.env.STRATA_DATA || 'D:\\Strata-data'
+export const STRATA_DATA = process.env.STRATA_DATA || join(ROOT, 'models', 'strata')
 export function strataInstalled() { return existsSync(STRATA_CMD) }
 
 /** 已安装的 Strata 模型（`strata models list`）：[{id, state}]。state=present 才可用。 */

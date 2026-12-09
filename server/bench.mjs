@@ -102,8 +102,8 @@ const STRATA_HOME = process.env.STRATA_HOME
   || join(process.env.LOCALAPPDATA || join(process.env.USERPROFILE ?? '', 'AppData', 'Local'), 'Programs', 'Strata')
 /** strata.cmd（CLI 入口）路径；不存在 = 未安装。 */
 const STRATA_CMD = join(STRATA_HOME, 'control', 'bin', 'strata.cmd')
-/** Strata 的模型数据目录（pack/MTP/图片文件都在这），默认 D:\Strata-data。 */
-const STRATA_DATA = process.env.STRATA_DATA || 'D:\\Strata-data'
+/** Strata 的模型数据目录（pack/MTP/图片文件都在这），与 llama 的模型同放 models\（5.4.30 起）。 */
+const STRATA_DATA = process.env.STRATA_DATA || join(DIRS.models, 'strata')
 
 /** llama-server 启动参数（纯函数，便于自测）。
  *  5.1.7：`--load-mode` 真正下发——'none' = 不进 mmap（内存账本落 standby），'' = llama.cpp 默认 auto(mmap)。 */
