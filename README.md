@@ -4,6 +4,9 @@
 
 ## 更新日志
 
+### 5.4.24
+- **Strata PLE 查表档位可切 Q8**（用户 2026-12-09「下载更大的查表，替换原查表文件」）：`STRATA_PLE=q8` 用 `Qwen4-35B-A3B-PLE-Q8_0.gguf`（20.3GB，官方说明「更准」），默认仍是 q4（10.7GB）。Q8 表文件必须先在位，否则 Strata 启动报 missing 并 exit 6。
+- selftest、strata-edge 保持全绿。
 ### 5.4.23
 - **Strata 的 PLE 查表改走文件映射，省 10.4GB 内存**（用户 2026-12-09「对话一长，内存和显存都要爆」→「继续，注意显存内存占用」）：启动器起 Strata 时加 `--set ple-io=mmap`（引擎的 `--ple-io` 不在 launch 参数里，只能通过 `--set` 透传）。实测同一配置（Balanced-abliterated / 240K / kv int8 / 12K token prompt）对照：锁 RAM 时内存空闲 24.7→3.7GB、工作集 20.8GB；mmap 时内存空闲 24.8→14.1GB、工作集 10.1GB；短问答 134 vs 137ms、预填充 7766 vs 7741 t/s、解码 41.3 vs 41.2 t/s——**内存省 10.4GB，速度无损**。可用 `STRATA_PLE_IO` 改回 ram/direct。
 - selftest、strata-edge 保持全绿。

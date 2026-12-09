@@ -397,6 +397,13 @@ function strataPleIo() {
   return ['mmap', 'ram', 'direct'].includes(v) ? v : 'mmap'
 }
 
+/** PLE 查表档位（5.4.24）。默认 `q4`（10.7GB）；`STRATA_PLE=q8` 用 Q8_0 表（20.3GB，更准）。
+ *  Q8 表需要文件 `Qwen4-35B-A3B-PLE-Q8_0.gguf` 在位，否则 Strata 启动会报 missing 并 exit 6。 */
+function strataPle() {
+  const v = String(readConfig().STRATA_PLE ?? '').trim().toLowerCase()
+  return v === 'q8' ? 'q8' : 'q4'
+}
+
 /** 5.1.9：用 Strata 起本地模型（Ctrl 用户要求「推理引擎选那个就可以用那个」）。
  *  Strata 与 llama-server 的区别：
  *   - `strata launch --no-tui` 在服务就绪后**自己退 0**、服务留在后台 → 不能用子进程存活判状态，
@@ -427,7 +434,7 @@ async function startLlmStrata(cfg) {
     '--data-dir', STRATA_DATA,
     '--context', String(ctx),
     '--port', String(cfg.LLM_PORT),
-    '--ple', 'q4',              // 固定 Q4 表：Q8 要另下 21.7GB，且启动会卡在下载
+    '--ple', strataPle(),       // 5.4.24：STRATA_PLE=q8 可切 Q8_0 表（20.3GB，更准）；默认 q4
     // 5.1.9：MTP 草稿层先关掉——不传的话 Strata 默认要下 ~1GB 的 draft 层，
     // 首次启动会卡在下载上（实测 160s 显存没动静）。要加速时下载好再开。
     '--mtp', mtpEnabled() ? 'on' : 'off',

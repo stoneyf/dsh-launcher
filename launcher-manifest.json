@@ -1,5 +1,5 @@
 {
-    "version":  "5.4.23",
-    "notes":  "5.4.19~5.4.23：恢复实际参数修复（Strata 端口健康判据）/ 模型页默认选在跑的模型 / 参数区提示不被渲染抹掉 / Strata 上下文按 1M 声明 / PLE 查表走文件映射省 10.4GB 内存",
-    "url":  "https://github.com/stoneyf/dsh-launcher/releases/download/v5.4.23/launcher-v5.4.23.zip"
+    "version":  "5.4.24",
+    "notes":  "5.4.24：Strata PLE 查表可切 Q8（STRATA_PLE=q8，20.3GB 更准，文件在位即可用）",
+    "url":  "https://github.com/stoneyf/dsh-launcher/releases/download/v5.4.24/launcher-v5.4.24.zip"
 }
