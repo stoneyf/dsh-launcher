@@ -2,7 +2,63 @@
 
 本地图形化启动器：一键管理 DeepSeek Harness（dsh）+ 本地大模型（llama.cpp）+ 下载任务，Electron 桌面窗口（可回退纯 Node 浏览器模式）。
 
+## 项目结构与依赖（重要：这些不能随便移动）
+
+> **原则（2026-12-10 用户拍板）**：启动器需要的一切都必须放在 `D:\dsh-launcher` 里面，不要放到 `C:\Users\...`、其它盘或系统目录。外部路径一旦被当垃圾清理掉，启动器 / 插件 / 模型会整体起不来（2026-12-10 因此崩过一次，见 5.4.31）。
+
+### 目录职责
+
+| 目录 | 作用 | 能不能动 |
+|---|---|---|
+| `server\` | 启动器后端：HTTP 路由、服务编排、启动自检、版本/更新/下载/会话 | 改要跑 `test\selftest.mjs` |
+| `gui\` | 无构建前端，后端直接从磁盘读；改完刷新浏览器即生效 | 可改，保持零依赖 |
+| `electron\` | 桌面壳（窗口/托盘/图标）；userData 固定到 `.userdata` | 可改 |
+| `harness\` | 内置 DSH Harness 本体 | **不要手动改**（升级会覆盖） |
+| `data\` | DSH_HOME：`profiles\web`（profile + 插件 node_modules）、sessions、storages、logs | 不要删 |
+| `models\` | 本地模型（gguf、`strata\`） | **不要删** |
+| `llm\` | llama-server.exe（llama.cpp 引擎） | **不要删** |
+| `runtime\node` | 内置 Node + npm，所有命令的运行时 | **不要删** |
+| `vendor\` | 自包含第三方组件：`strata\`（app + data\components）、`pnpm\`（11.22.0）、`bin\`（bsk.exe）、`pnpm-home\`（store） | 不要删 |
+| `config\launcher.env` | 配置唯一真相源 | 不要删 |
+| `logs\` | 运行日志、`launcher.token`、pid、`llm-run.json` | 可清，服务运行中会重建 |
+| `test\` | `selftest.mjs` 后端自测 | 保持全绿 |
+| `workspace\` | 工作区：会话数据、临时脚本、备份 | 可清理，不影响运行 |
+
+### 依赖清单（全部在启动器文件夹内）
+
+| 依赖 | 位置 | 谁在用 | 删掉的后果 |
+|---|---|---|---|
+| Node/npm | `runtime\node` | 启动器、dsh、插件安装 | 全挂 |
+| pnpm 11.22.0 | `vendor\pnpm`（已插到 PATH 最前） | `dsh plugin install`、插件管理器 | 装/更新插件失败 |
+| bsk | `vendor\bin\bsk.exe` | browser-skill 插件的浏览器工具 | 浏览器工具报 spawn ENOENT |
+| cloudflared | `data\profiles\web\node_modules\cloudflared\bin\cloudflared.exe` 与 `node_modules\bin\cloudflared.exe` | dsh-tasks 的 Cloudflare 隧道（远程访问） | 公网 `dsh.shiyuanfa.org` 变 530 |
+| Strata | `vendor\strata\app` + `vendor\strata\data\components` | Strata 推理引擎（可选，当前用 llama.cpp） | 模型下拉里的 Strata 组不可用 |
+| llama.cpp | `llm\llama-server.exe` | 本地模型推理 | 本地模型起不来 |
+| Harness | `harness\` | dsh 本体（对话/插件宿主） | 完全没有界面 |
+| 模型 | `models\` | 本地推理 | 模型丢失 |
+
+### 后续开发的硬规矩
+
+1. **新增依赖一律放 `D:\dsh-launcher` 下**，第三方二进制/CLI 放 `vendor\`，不要装到 `%APPDATA%`、`%LOCALAPPDATA%` 或其它盘。
+2. 需要从 PATH 调用的 CLI，放 `vendor\bin` 或 `vendor\pnpm\node_modules\.bin` —— `server\core.mjs` 启动时已把这两个目录插到 PATH 最前。
+3. 运行期状态不要写进 `C:\Users\...`；Electron 的 userData 已用 `app.setPath('userData', ...)` 固定到 `.userdata`。
+4. 引用外部数据的配置（如 Strata 的 `install\*.json`、`launch\*.json`）要批量改写到启动器路径；JSON 里是转义双反斜杠，改完 `grep` 确认 0 命中。
+5. 改完启动器代码跑 `node test\selftest.mjs`，保持全绿；改前端刷新浏览器即可。
+6. **不要把插件源码推到公开仓库 `stoneyf/dsh-launcher`**（插件在私有仓库 `stoneyf/dsh-tasks-yf`）。
+
 ## 更新日志
+
+### 5.4.31
+- **依赖全部收进启动器目录（用户要求：「启动器文件夹以外的都不保留，该改路径就该改路径」）**：
+  - PATH 最前插入 `vendor\bin`、`vendor\pnpm\node_modules\.bin`；pnpm 11.22.0 用内置 npm 从镜像装进 `vendor\pnpm`（原 C 盘全局 pnpm 已损坏成空壳）；bsk 复制到 `vendor\bin`。
+  - Electron userData 用 `app.setPath` 固定到 `.userdata`；删除旧 `%APPDATA%\dsh-launcher`。
+  - Strata 整体迁到 `vendor\strata`（app + data\components）；删除 `D:\Strata-data` junction；install/launch 配置里的绝对路径批量改写到启动器内。
+  - 桌面版 Strata 已卸载；`C:\Users\...\.strata`、旧 AppData 目录、旧 DSH home 已迁走/删除。
+- **模型下拉恢复并列 Strata 与 llama.cpp**：不再因为「没跑的那个会 404」而隐藏 Strata 组，显示名带「（Strata 未运行）」。
+- **dsh-tasks Auto 修复**：补 `model.settingsPath` / `model.local` / `model.api`（缺失时插件根本不注册模型路由）；云端兜底为 `deepseek-official / deepseek-flash`。
+- README 新增「项目结构与依赖」章节，写明目录职责、依赖清单和后续开发硬规矩。
+- **恢复 dsh-tasks 的实测显存门禁**（插件源码被旧版覆盖后丢过）：`launcherVram()` 优先读 `current?.vramPeakMiB`（真实峰值不加余量），没有实测才退回 totalMiB 估算，避免「明明装得下却走云端」。
+- selftest 241/0 全绿。
 
 ### 5.4.30
 - **无审查模型接入 Auto**（用户 2026-12-09「现在这个模型是无审查的吗」→「看图」→「Auto没了」）：本地模型切到 Strata 自定义构建 `qwen4-35b-a3b-custom-qwen4-abliterated`（Qwen4-35B-A3B Balanced-abliterated `.strata`，21.08GB，1M 上下文、195 t/s、实测不拒答）。查表复用官方 GGUF 的 shard2（`per_layer_token_embd.weight`，IQ4_NL，正好是 PLE-Q4 档）硬链接成 `Qwen4-35B-A3B-PLE-Q4.gguf`，省 10.7GB 下载；分词器从官方 pack 拷进自定义包。

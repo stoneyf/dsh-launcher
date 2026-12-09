@@ -12,11 +12,18 @@ import { spawnSync } from 'node:child_process'
 import { createRequire } from 'node:module'
 import net from 'node:net'
 
-export const LAUNCHER_VERSION = '5.4.30'
+export const LAUNCHER_VERSION = '5.4.31'
 
 const serverDir = dirname(fileURLToPath(import.meta.url))
 /** 根目录：默认取 server 上一级；DSH_LAUNCHER_ROOT 可覆盖（与传给 dsh 进程的同名变量一致，便于测试与外部发现）。 */
 export const ROOT = resolve(process.env.DSH_LAUNCHER_ROOT || join(serverDir, '..'))
+
+// 6.0：把启动器自带的 CLI 放到 PATH 最前面（pnpm 用于插件安装、bsk 用于 browser-skill 插件）。
+// 不能再依赖 %APPDATA%\npm、%USERPROFILE%\.local\bin 里的全局副本——C 盘一被清理，
+// 「装插件」「浏览器工具」就全废，且报错很难懂（spawn pnpm ENOENT / spawn bsk ENOENT）。
+for (const cliDir of [join(ROOT, 'vendor', 'bin'), join(ROOT, 'vendor', 'pnpm', 'node_modules', '.bin'), join(ROOT, 'vendor', 'pnpm')]) {
+  if (existsSync(cliDir)) process.env.PATH = `${cliDir};${process.env.PATH ?? ''}`
+}
 
 export const DIRS = {
   root: ROOT,
@@ -36,10 +43,20 @@ export const CONFIG_FILE = join(DIRS.config, 'launcher.env')
 export const SETTINGS_FILE = join(DIRS.data, 'settings.yaml')
 
 // ---------- Strata 推理引擎（5.1.9：作为「可切换的本地推理引擎」，不只在参数测试里用） ----------
-/** Strata 安装根目录（STRATA_HOME 可覆盖）。CLI 入口是 control\bin\strata.cmd。 */
+/** Strata 安装根目录（STRATA_HOME 可覆盖）。CLI 入口是 control\bin\strata.cmd。
+ *  6.0：优先用启动器自带的 vendor\strata\app（2026-12-10 起依赖一律放启动器文件夹内，
+ *  不再依赖 %LOCALAPPDATA%\Programs\Strata——C 盘一被清理启动器就认不到引擎）。 */
+const STRATA_VENDOR_APP = join(ROOT, 'vendor', 'strata', 'app')
+const STRATA_VENDOR_COMPONENTS = join(ROOT, 'vendor', 'strata', 'data', 'components')
 export const STRATA_HOME = process.env.STRATA_HOME
-  || join(process.env.LOCALAPPDATA || join(process.env.USERPROFILE ?? '', 'AppData', 'Local'), 'Programs', 'Strata')
+  || (existsSync(join(STRATA_VENDOR_APP, 'control', 'bin', 'strata.cmd'))
+    ? STRATA_VENDOR_APP
+    : join(process.env.LOCALAPPDATA || join(process.env.USERPROFILE ?? '', 'AppData', 'Local'), 'Programs', 'Strata'))
 export const STRATA_CMD = join(STRATA_HOME, 'control', 'bin', 'strata.cmd')
+// 组件目录（control/引擎/python）也从启动器目录读：子进程继承 process.env，strata.py 认 STRATA_COMPONENTS_DIR。
+if (!process.env.STRATA_COMPONENTS_DIR && existsSync(STRATA_VENDOR_COMPONENTS)) {
+  process.env.STRATA_COMPONENTS_DIR = STRATA_VENDOR_COMPONENTS
+}
 /** Strata 的模型数据目录（pack/PLE/视觉都在这），默认 D:\Strata-data。 */
 export const STRATA_DATA = process.env.STRATA_DATA || join(ROOT, 'models', 'strata')
 export function strataInstalled() { return existsSync(STRATA_CMD) }
@@ -1033,6 +1050,11 @@ export function syncSettings() {
   //   这样对话下拉框里 llama.cpp 和 Strata 各成一组。
   //   两个 provider 指向同一个 8080（同一时刻只有一个引擎在服务），选到没在跑的那个会 404；
   //   但两边都列出来、绝不隐藏——用户对「原有的东西少了一样」极敏感（5.4.12 的教训）。
+  // 只有当前引擎是 Strata 时才把 local-strata 挂给 Harness。llama.cpp 引擎下 8080 上跑的是
+  // 另一个模型，列出 strata 模型只会让下拉框里出现一个选了必 404 的选项。
+  // 2026-12-10 用户反馈「下拉菜单没有 Strata 的模型」：**必须恢复两边都列**，没跑的那个靠
+  // 显示名标「（Strata 未运行）」。用户对「原有的东西少了一样」极敏感（5.4.12 教训），
+  // 不要自作聪明隐藏选项。
   const sm = strataModelId()
   let localStrata = null
   if (sm) {
@@ -1074,16 +1096,21 @@ export function syncSettings() {
     apiKeyEnv: 'LLM_API_KEY',
     models: llamaModels,
   }
-  // 只更新这两个本地 provider，云端 deepseek（DEEPSEEK_API_KEY）保持不动。
-  // patchProfileEntries 是整段覆盖语义，所以先把现有 providers 读出来再合回去。
-  const piConfig = { providers: { deepseek: { apiKeyEnv: 'DEEPSEEK_API_KEY' } } }
+  // 只更新本地 provider，云端 DeepSeek 交给 harness 自带的 deepseek-official（账号/API key 插件）。
+  // 旧版这里还会再挂一条 pi-ai 的 `deepseek` 路由 → 模型下拉里同一批 DeepSeek 模型出现两次
+  // （用户 2026-12-10「将DeepSeek模型合并一下，重复了」）。检测到内置插件就删掉 pi-ai 那条。
+  const hasBuiltinDeepseek = existsSync(join(DIRS.harness, 'node_modules', '@deepseek-ai', 'dsh-llm-deepseek-api-key'))
   const existing = readProfileEntry('llm-pi-ai')
-  if (existing?.config?.providers && typeof existing.config.providers === 'object') {
-    const merged = { ...existing.config.providers, 'local-llama': localLlama }
-    if (localStrata) merged['local-strata'] = localStrata
-    else delete merged['local-strata']        // 没有 Strata 模型时别留一条会 404 的空路由
-    piConfig.providers = merged
-  }
+  // 不论 profile 里有没有旧的 llm-pi-ai 条目，都要把本地 provider 写全（旧的写法在
+  // 「条目不存在」时什么都写不进去 → 首次启动模型下拉是空的，踩过一次）。
+  const merged = (existing?.config?.providers && typeof existing.config.providers === 'object')
+    ? { ...existing.config.providers }
+    : {}
+  merged['local-llama'] = localLlama
+  if (localStrata) merged['local-strata'] = localStrata
+  else delete merged['local-strata']        // 没有 Strata 模型时别留一条会 404 的空路由
+  if (hasBuiltinDeepseek) delete merged.deepseek
+  const piConfig = { providers: merged }
   // 默认模型（4.5.6 起改）：启动器**不再替用户指定具体本地模型**。
   // 以前每次都写 `provider: local-llama, model: <当前文件>`，带来两个坏事：
   //   ① 把 Auto 路由架空 —— 会话一上来就拿到具体模型，dsh-tasks 的 Auto 适配器
@@ -1121,18 +1148,23 @@ export function syncSettings() {
   const tasksEntry = readProfileEntry('dsh-tasks-yf')
   const tLocal = tasksEntry?.config?.model?.local
   if (tLocal && typeof tLocal === 'object') {
-    const wantProvider = localStrata ? 'local-strata' : 'local-llama'
+    // 关键：**只有引擎确实是 Strata 时**才让 Auto 指向 local-strata。
+    // localStrata 现在「永远列给下拉框」（引擎不是 Strata 也在，标「Strata 未运行」），
+    // 但那只是目录展示；拿它去写 Auto 的路由目标会导致
+    // `pi-ai provider "local-strata" has no configured model "<llama 模型 id>"`，Auto 失效。
+    const routingStrata = llmEngine() === 'strata' && localStrata !== null
+    const wantProvider = routingStrata ? 'local-strata' : 'local-llama'
     const poolFirst = Array.isArray(tLocal.pool) ? tLocal.pool[0]?.id : null
-    const wantName = localStrata ? sm.id : (poolFirst ?? tLocal.name)
+    const wantName = routingStrata ? sm.id : (poolFirst ?? tLocal.name)
     // 5.4.28：**pool 也要跟着换**（用户 2026-12-09「无法切换本地模型」）。
     //   dsh-tasks 用 pool[].id 去匹配服务器 `/v1/models` 自报的 id；换了模型（如 .strata → GGUF）后
     //   池里还是旧 id（`Qwen4-35B-A3B-Uncensored-Q4_K_M`，已删）→ 匹配不上 → Auto 组没有本候选 → 切不过去。
     //   只在「池里一个当前引擎的模型都没有」时整体替换（保留池里第一条的 tasks 列表），
     //   用户自己维护的多模型池不动。
     let newPool = tLocal.pool
-    const serverIds = localStrata ? [sm.id] : llamaModels.map(m => m.id)
+    const serverIds = routingStrata ? [sm.id] : llamaModels.map(m => m.id)
     const poolHasCurrent = Array.isArray(tLocal.pool) && tLocal.pool.some(p => serverIds.includes(String(p?.id ?? '')))
-    if (localStrata && !poolHasCurrent) {
+    if (routingStrata && !poolHasCurrent) {
       const tasks = Array.isArray(tLocal.pool?.[0]?.tasks) ? tLocal.pool[0].tasks : ['default', 'long', 'quality', 'safety']
       newPool = [{ id: sm.id, tasks, ...(strataModelReadsPictures(sm.id) ? { vision: true } : {}) }]
     }

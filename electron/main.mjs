@@ -13,6 +13,10 @@ import { readConfig, ensureDirs, DIRS } from '../server/core.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
 
+// 6.0：Electron 自己也会在 %APPDATA%\<name> 建 userData（Local Storage / Cache / GPUCache）。
+// 按要求「启动器文件夹以外的不保留」，统一落到 <launcher>\.userdata。
+try { app.setPath('userData', join(here, '..', '.userdata')) } catch { /* 早期版本不支持则忽略 */ }
+
 function elog(...args) {
   const line = `[${new Date().toISOString()}] ${args.map(a => (typeof a === 'string' ? a : JSON.stringify(a))).join(' ')}`
   try {
