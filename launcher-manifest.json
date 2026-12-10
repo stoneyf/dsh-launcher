@@ -1,5 +1,5 @@
 {
-    "version":  "5.4.31",
-    "notes":  "5.4.31：依赖全部收进启动器目录——PATH 前置 vendor\\bin 与 vendor\\pnpm（pnpm 11.22.0），bsk 放 vendor\\bin；Electron userData 固定到 .userdata；Strata 迁到 vendor\\strata 并删掉 D:\\Strata-data junction。另修：Auto 路由必须跟当前引擎一致（不会再拿 local-strata 去找 llama 模型）；DeepSeek 模型合并去重（只留内置 deepseek-official）；modlens 改为自动识图、不再注册 (modlens vision) 模型条目；README 新增「项目结构与依赖」章节。selftest 241/0。",
-    "url":  "https://github.com/stoneyf/dsh-launcher/releases/download/v5.4.31/launcher-v5.4.31.zip"
+    "version":  "5.4.32",
+    "notes":  "5.4.32：① 插件用户级状态目录收进启动器（MEOW_MEMORY_HOME/BSK_HOME/MODLENS_HOME → data 下），C 盘 .dsh-meow/.bsk/.modlens 已迁移删除；② bsk daemon 改由计划任务托管（必须跑在 agent Job 之外），core.mjs 新增 ensureBskDaemon()，启动器启动时自动确保；③ preflight 新增 plugin-paths 检查（静态扫插件里的 homedir/APPDATA 引用）+ 修复 profile-patch-dupids 误报（只查顶层 id）；④ README 增加「插件准入规则」7 条；selftest 241/0。",
+    "url":  "https://github.com/stoneyf/dsh-launcher/releases/download/v5.4.32/launcher-v5.4.32.zip"
 }

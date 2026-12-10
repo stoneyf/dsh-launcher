@@ -25,7 +25,7 @@ import {
   estimateVram, ctxForModel,
   bumpAutoMoeOverride, autoMoeLayers, moePerLayerMiB,
   isRouterMode,
-  llmEngine, strataInstalled, strataModelList, actualLlmParams,
+  llmEngine, strataInstalled, strataModelList, actualLlmParams, ensureBskDaemon,
 } from './core.mjs'
 import * as services from './services.mjs'
 import * as gpu from './gpu.mjs'
@@ -927,6 +927,8 @@ export function startServer({ port = 0, onRelaunch = null } = {}) {
         if (!restored && process.argv.includes('--silent')) void ensureAutoStartServices()
         // D（4.5）：Auto 兜底看门狗——本地模型挂掉 >30s 时自动切会话到云端
         services.startWatchdog()
+        // 6.2：顺手确保 browser-skill 的 bsk daemon（由计划任务托管，不能跑在 agent 的 Job 里）
+        ensureBskDaemon()
         // 5.1.4：显存/内存监控。LLM_AUTO_UNLOAD=1 时严重吃紧自动卸载 router 里已加载的模型；
         // 否则只警告（GUI 横幅提示），不误踢用户正在用的模型。
         resmon.setUnloadImpl(async () => {

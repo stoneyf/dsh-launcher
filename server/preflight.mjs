@@ -237,6 +237,19 @@ export function checkProfile(name = 'web') {
   return results
 }
 
+/** 顶层 patch 条目的重复 id（6.2）：嵌套的 `- id:`（模型池、provider models）不算重复。 */
+function topLevelDuplicateIds(doc) {
+  const seen = new Set()
+  const dups = []
+  for (const row of doc) {
+    const id = row && typeof row === 'object' && typeof row.id === 'string' ? row.id : null
+    if (id === null) continue
+    if (seen.has(id)) dups.push({ id, lines: [] })
+    else seen.add(id)
+  }
+  return dups
+}
+
 /** 检查 profile 的 cordis.patch.yml：YAML 语法错会直接让 dsh 起不来。 */
 export function checkProfilePatch(name = 'web') {
   const file = join(profileDir(name), 'cordis.patch.yml')
@@ -266,13 +279,19 @@ export function checkProfilePatch(name = 'web') {
   } else {
     out.push({ id: 'profile-patch', level: LEVEL.FATAL, ok: true, title: 'profile patch YAML 合法', detail: file })
   }
-  // 重复 id：不致命（合法 YAML），但语义含糊，提示用户
-  const dupIds = findDuplicateIds(text)
+  // 重复 id：不致命（合法 YAML），但语义含糊，提示用户。
+  // 6.2：有 js-yaml 就用解析结果只看**顶层**条目——嵌套的 `- id:`（dsh-tasks 的 pool、
+  // llm-pi-ai 的 models）不是 patch 条目，文本启发式会把同名模型 id 误报成重复。
+  const dupIds = parsed.ok && parsed.available && Array.isArray(parsed.value)
+    ? topLevelDuplicateIds(parsed.value)
+    : findDuplicateIds(text)
   if (dupIds.length > 0) {
     out.push({
       id: 'profile-patch-dupids', level: LEVEL.WARN, ok: false,
       title: `profile patch 有 ${dupIds.length} 个重复 id（YAML 合法，但后者会覆盖前者）`,
-      detail: dupIds.map(d => `"${d.id}" 出现在第 ${d.lines.join('、')} 行`).join('；'),
+      detail: dupIds.map(d => (Array.isArray(d.lines) && d.lines.length)
+        ? `"${d.id}" 出现在第 ${d.lines.join('、')} 行`
+        : `"${d.id}" 在顶层层级重复出现`).join('；'),
       fix: '确认是否有意为之（如用 disabled: true 关闭某插件）；否则删掉多余那条',
       advisory: true,
     })
@@ -370,6 +389,60 @@ export function checkPluginDeps(name = 'web') {
   return out
 }
 
+/**
+ * 6.2：新装插件的「C 盘依赖」体检（2026-12-10 事故后定的规矩）。
+ *
+ * 插件只应把状态写进 D:\dsh-launcher。优先用插件自带的 env 覆盖
+ * （MEOW_MEMORY_HOME / BSK_HOME / MODLENS_HOME…）；没有变量的就改代码 / 打补丁。
+ * 这里静态扫插件代码里对 homedir()、APPDATA、LOCALAPPDATA、USERPROFILE 的引用，
+ * 给安装后一个可见清单。只做 WARN/advisory，不禁用——有的插件读 homedir 只是找浏览器 profile。
+ */
+export function checkPluginPaths(name = 'web') {
+  const dir = profileDir(name)
+  let pkg = null
+  try { pkg = readJson(join(dir, 'package.json')) } catch { return [] }
+  const bundles = (pkg.dsh?.profile?.bundles ?? []).filter(b => !b.startsWith('@deepseek-ai/'))
+  const hits = []
+  const RE = /homedir\(\)|process\.env\.(APPDATA|LOCALAPPDATA|USERPROFILE)/
+  const collect = (root, depth, out) => {
+    if (depth > 3 || out.length > 120) return
+    let ents = []
+    try { ents = readdirSync(root, { withFileTypes: true }) } catch { return }
+    for (const e of ents) {
+      if (out.length > 120) return
+      const p = join(root, e.name)
+      if (e.isDirectory()) { if (e.name !== 'node_modules') collect(p, depth + 1, out); continue }
+      if (!e.isFile() || !/\.(js|mjs|cjs)$/.test(e.name)) continue
+      try { if (statSync(p).size > 2 * 1024 * 1024) continue } catch { continue }
+      out.push(p)
+    }
+  }
+  for (const b of bundles) {
+    const pkgDir = resolvePackageDir(b, dir)
+    if (!pkgDir) continue
+    const files = []
+    for (const sub of ['lib', 'dist', 'dsh', 'src']) collect(join(pkgDir, sub), 0, files)
+    const found = []
+    for (const f of files) {
+      let t = ''
+      try { t = readFileSync(f, 'utf8') } catch { continue }
+      const m = RE.exec(t)
+      if (m) found.push(`${basename(dirname(f))}/${basename(f)} → ${m[0]}`)
+      if (found.length >= 4) break
+    }
+    if (found.length > 0) hits.push({ name: b, files: found })
+  }
+  if (hits.length === 0) {
+    return [{ id: 'plugin-paths', level: LEVEL.WARN, ok: true, title: '插件没有硬编码用户主目录/AppData', detail: `${bundles.length} 个插件` }]
+  }
+  return [{
+    id: 'plugin-paths', level: LEVEL.WARN, ok: false, advisory: true,
+    title: `${hits.length} 个插件引用了用户主目录/AppData（可能写 C 盘）`,
+    detail: hits.map(h => `${h.name}：${h.files.join('、')}`).join('；'),
+    fix: '给插件加 env 覆盖（MEOW_MEMORY_HOME / BSK_HOME 等）或改代码指向 D:\\dsh-launcher\\data；规则见 README「插件准入规则」',
+  }]
+}
+
 /** 检查会话日志损坏：dsh 会在 apply loader entry workspace 时因损坏日志而失败。 */
 export function checkSessionLogs(limit = 400) {
   const dir = join(DIRS.data, 'sessions')
@@ -441,6 +514,7 @@ export function runChecks(name = 'web') {
     ...checkProfilePatch(name),
     ...checkBundleManifests(name),
     ...checkPluginDeps(name),
+    ...checkPluginPaths(name),
     ...checkSessionLogs(),
   ]
     // 防御：任何单项检查写错（返回 undefined / 漏 level）都不该污染整体结论，

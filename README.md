@@ -46,8 +46,22 @@
 5. 改完启动器代码跑 `node test\selftest.mjs`，保持全绿；改前端刷新浏览器即可。
 6. **不要把插件源码推到公开仓库 `stoneyf/dsh-launcher`**（插件在私有仓库 `stoneyf/dsh-tasks-yf`）。
 
+### 插件准入规则（新装插件必须满足）
+
+1. **只装进 profile**：一律通过 `dsh plugin add` / 插件市场装到 `data\profiles\web\node_modules`；pnpm store（`vendor\pnpm-home`）与 npm cache（`npm-cache`）也都在启动器内。
+2. **版本门禁不绕过**：dsh 安装器按 `engines.dsh` / peer 依赖拒装的就是真不兼容（例：`remote-web-ui 0.4.22` 要 dsh ≥ 0.2.3-alpha.2，在 0.2.2-rc.5 上只能固定 0.4.21）。不要加版本豁免。
+3. **运行时状态必须写 `D:\dsh-launcher`**：优先用插件自带的 env 覆盖——`MEOW_MEMORY_HOME`（meow-memory）、`BSK_HOME`（browser-skill）；没有变量的就改代码/打补丁（如 `MODLENS_HOME`）——这些 env 由 `core.mjs` 统一设置。
+4. **外部 CLI 放 `vendor\` 并前置 PATH**：pnpm、bsk 已就位；新 CLI 同样放 `vendor\bin`，否则 C 盘清理后 `spawn xxx ENOENT`。
+5. **装完看启动自检**：维护页「启动自检」会静态扫插件代码里的 `homedir()` / `APPDATA` / `LOCALAPPDATA` / `USERPROFILE` 引用（`plugin-paths` 项），提示哪些插件可能又写 C 盘。
+6. **构建脚本走 allowBuilds**：pnpm 11 不批准就不装（`ERR_PNPM_IGNORED_BUILDS`），批准清单写在 `data\profiles\web\pnpm-workspace.yaml`，别用 `ignore-scripts` 绕过。
+7. **改完记录**：README changelog 记一笔，跑 selftest 保持全绿。
+
 ## 更新日志
 
+### 5.4.32
+- **插件用户级状态目录收进启动器**：`MEOW_MEMORY_HOME`（meow-memory）、`BSK_HOME`（browser-skill 的 bsk）、`MODLENS_HOME`（modlens，插件原硬编码 `~/.modlens`，已打两行补丁）统一指向 `D:\dsh-launcher\data\`，由 core.mjs 设置、dsh 子进程继承；C 盘 `.dsh-meow`/`.bsk`/`.modlens` 已迁移删除。
+- **bsk daemon 交给计划任务托管**：它必须跑在 agent 命令的 Job 之外（否则 detach 报 os error 5），新增 ONLOGON 任务 `DSH bsk Daemon` 跑 `scripts\bsk-daemon.cmd`；启动器启动时用 `ensureBskDaemon()` 顺手 Run 一次。
+- selftest 241/0。
 ### 5.4.31
 - **依赖全部收进启动器目录（用户要求：「启动器文件夹以外的都不保留，该改路径就该改路径」）**：
   - PATH 最前插入 `vendor\bin`、`vendor\pnpm\node_modules\.bin`；pnpm 11.22.0 用内置 npm 从镜像装进 `vendor\pnpm`（原 C 盘全局 pnpm 已损坏成空壳）；bsk 复制到 `vendor\bin`。

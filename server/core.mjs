@@ -12,7 +12,7 @@ import { spawnSync } from 'node:child_process'
 import { createRequire } from 'node:module'
 import net from 'node:net'
 
-export const LAUNCHER_VERSION = '5.4.31'
+export const LAUNCHER_VERSION = '5.4.32'
 
 const serverDir = dirname(fileURLToPath(import.meta.url))
 /** 根目录：默认取 server 上一级；DSH_LAUNCHER_ROOT 可覆盖（与传给 dsh 进程的同名变量一致，便于测试与外部发现）。 */
@@ -23,6 +23,42 @@ export const ROOT = resolve(process.env.DSH_LAUNCHER_ROOT || join(serverDir, '..
 // 「装插件」「浏览器工具」就全废，且报错很难懂（spawn pnpm ENOENT / spawn bsk ENOENT）。
 for (const cliDir of [join(ROOT, 'vendor', 'bin'), join(ROOT, 'vendor', 'pnpm', 'node_modules', '.bin'), join(ROOT, 'vendor', 'pnpm')]) {
   if (existsSync(cliDir)) process.env.PATH = `${cliDir};${process.env.PATH ?? ''}`
+}
+
+// 6.1：插件自己的「用户级状态目录」也收进启动器，否则默认会写 C:\Users\<用户>\
+//   meow-memory → ~/.dsh-meow（原生支持 MEOW_MEMORY_HOME）
+//   browser-skill 的 bsk → ~/.bsk（原生支持 BSK_HOME）
+//   modlens → ~/.modlens（原生没有覆盖变量，插件代码已按 MODLENS_HOME 打了小补丁）
+for (const [name, sub] of [['MEOW_MEMORY_HOME', 'storages/meow-memory'], ['BSK_HOME', 'bsk'], ['MODLENS_HOME', 'modlens']]) {
+  if (!process.env[name]) process.env[name] = join(ROOT, 'data', ...sub.split('/'))
+}
+
+/** 6.2：确保 browser-skill 的 bsk daemon 在跑。
+ *  bsk daemon 必须跑在「不是 agent 命令 Job」的宿主里，否则 detach 会被 Job Object 拒绝（os error 5），
+ *  所以由 Windows 计划任务 "DSH bsk Daemon"（ONLOGON）托管；启动器启动时顺手 Run 一次，
+ *  已在跑时 bsk 会自己抢锁失败退出，不会起第二份。找不到任务就静默跳过。 */
+export function ensureBskDaemon() {
+  try {
+    const task = 'DSH bsk Daemon'
+    const bsk = join(ROOT, 'vendor', 'bin', 'bsk.exe')
+    if (!existsSync(bsk)) return false
+    const bat = join(ROOT, 'scripts', 'bsk-daemon.cmd')
+    if (!existsSync(bat)) {
+      mkdirSync(dirname(bat), { recursive: true })
+      writeFileSync(bat, [
+        '@echo off',
+        `set BSK_HOME=${join(ROOT, 'data', 'bsk')}`,
+        `"${bsk}" daemon start --foreground`,
+        '',
+      ].join('\r\n'), 'ascii')
+    }
+    const q = spawnSync('schtasks', ['/Query', '/TN', task], { windowsHide: true, timeout: 10000 })
+    if (q.status !== 0) {
+      spawnSync('schtasks', ['/Create', '/TN', task, '/SC', 'ONLOGON', '/RL', 'LIMITED', '/F', '/TR', `"${bat}"`], { windowsHide: true, timeout: 15000 })
+    }
+    spawnSync('schtasks', ['/Run', '/TN', task], { windowsHide: true, timeout: 10000 })
+    return true
+  } catch { return false }
 }
 
 export const DIRS = {
