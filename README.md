@@ -71,6 +71,12 @@
 
 ## 更新日志
 
+### 5.4.40
+- **Strata 本地补丁开机自动重打**：server/strata-patches.mjs 把 6 处 control 补丁（读图探测、自定义构建识别、vision 开关、--ple-io 白名单、运行配置保留 --vision、STRATA_BUILD_FLAG_READY）登记成幂等补丁，拉起本地引擎前自动检查并补上；Strata 升级/重装后不用再手工修。注意只改**版本化组件目录**（data\components\control\<版本>），不碰 pp\control。
+- **PLE 内存模式真正生效**：STRATA_PLE_IO=direct 现在能传到引擎（之前参数被白名单丢掉，日志一直 locked in RAM）；实测可用内存 0.46GB → 10.55GB，解码 182 t/s。
+- **启动顺序改为 dsh 先行**（用户 2026-12-11 拍板：「dsh先启动，本地模型后启动，因为可以直接用云端，启动器就是围绕dsh开发的」）：一键启动时先起 dsh，本地模型随后加载，加载期间云端可用。
+- selftest 241/0。
+
 ### 5.4.39
 - **Strata 的用户数据从 C 盘搬到启动器目录**：strata 把运行配置、日志写死在 `%LOCALAPPDATA%\Strata`，没有配置项可改；现在启动引擎时给子进程覆盖 `LOCALAPPDATA` 到 `vendor\strata\data\localappdata`，C 盘不再被写（旧数据已迁移，C 盘残留已删）。只覆盖 strata 子进程，不影响 dsh / 插件的缓存位置。
 - **修「读图又失效了」**：`strata launch` 每次重写运行配置时会按「构建名是否官方」判断能否看图——自定义构建（`-custom-`）认不出 → `vision_ready(None)=False` → `--vision` 被删掉。现在认不出时改问引擎自报能力（`--features` 的 `vision=1`），读图恢复正常（实测 200，答「红色背景上有一个蓝色的圆形」）。

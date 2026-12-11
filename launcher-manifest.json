@@ -1,5 +1,5 @@
 {
-    "version":  "5.4.39",
-    "notes":  "Strata 用户数据搬离 C 盘 + 读图修复：\n- 启动引擎时给 strata 子进程覆盖 LOCALAPPDATA 到 vendor\\strata\\data\\localappdata，C 盘 AppData\\Local\\Strata 不再被写（旧数据已迁移并清理）；只影响 strata 子进程，不动 dsh/插件缓存\n- 修 strata launch 重写运行配置时剥掉 --vision 的问题：自定义构建（-custom-）认不出构建名时改问引擎自报能力（--features 的 vision=1），读图恢复\n- 实测：C 盘目录已删，引擎带 --vision 启动，发图 HTTP 200；selftest 241/0",
-    "url":  "https://github.com/stoneyf/dsh-launcher/releases/download/v5.4.39/launcher-v5.4.39.zip"
+    "version":  "5.4.40",
+    "notes":  "Strata 补丁自动重打 + 启动顺序 dsh 先行 + 远程访问信任域名：\n- 新增 server/strata-patches.mjs：6 处 Strata control 补丁登记成幂等表，拉起本地模型前自动重打（strata update 后不用手工修）；只改版本化组件目录 data\\components\\control\\\u003c版本\u003e\n- 启动顺序改为 dsh 先、本地模型后（用户拍板：启动器围绕 dsh，模型加载期间云端即可用）\n- 远程访问修复：启动器给 dsh 传 --trusted-host（取自 DSH_TRUSTED_HOSTS 与 remote-web-ui 的 publicBaseUrl），手机/外网打开插件市场不再报「不受信任的地址」\n- DSH bsk Daemon 计划任务改用 wscript 隐藏运行，桌面不再弹常驻 cmd 窗口\n- selftest 240/0",
+    "url":  "https://github.com/stoneyf/dsh-launcher/releases/download/v5.4.40/launcher-v5.4.40.zip"
 }

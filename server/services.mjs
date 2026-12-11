@@ -420,6 +420,11 @@ function strataSource() {
  *   - 同一 preset 只允许一个实例，重启必须带 `--restart`。
  *   - 模型不在 models\ 里，走 `--model <尺寸> --family <家族> --data-dir <目录>`。 */
 async function startLlmStrata(cfg) {
+  // 2026-12-11：Strata 的 6 处本地补丁在此确保（strata update 会覆盖它们，每次启动引擎前重打）
+  try {
+    const { applyStrataPatches } = await import('./strata-patches.mjs')
+    applyStrataPatches({ log: (m) => console.log(m) })
+  } catch (e) { console.error('[strata-patches] ' + (e?.message ?? e)) }
   if (!strataInstalled()) throw new Error('Strata 未安装（找不到 control\\bin\\strata.cmd）。')
   const model = strataModelId()
   if (!model) throw new Error('Strata 里没有可用模型（先运行 strata launch 装一个，或改 STRATA_MODEL）。')
@@ -673,6 +678,22 @@ async function readNewLog(fromOffset) {
  * 关键点：只有能明确归因到某个插件时才禁用；归因不到就如实抛错，
  * 不做「猜一个删掉」的破坏性动作。
  */
+/** 需要额外信任的对外域名：配置 DSH_TRUSTED_HOSTS（逗号分隔）+ profile 里 remote-web-ui 的 publicBaseUrl 主机名。
+ *  为什么需要：dsh web 的 Host/Origin 围栏只认回环地址，远程访问时插件（插件市场等）会 403。 */
+function trustedHosts() {
+  const out = new Set()
+  for (const h of String(readConfig().DSH_TRUSTED_HOSTS ?? '').split(',')) {
+    const v = h.trim()
+    if (v) out.add(v)
+  }
+  try {
+    const entry = readProfileEntry('remote-web-ui')
+    const base = entry?.config?.publicBaseUrl
+    if (typeof base === 'string' && base) out.add(new URL(base).hostname)
+  } catch { /* 没配就跳过 */ }
+  return [...out]
+}
+
 export async function startDshResilient(options = {}) {
   const attempts = []
   const pre = runPreflight('web', { auto: true })
@@ -741,6 +762,9 @@ export async function startDsh({ openBrowser = true, allowPortFallback = true } 
   const portSync = syncWebserverPort(port)
   if (portSync) console.log(`[launcher] ${portSync}`)
   const args = [bin, 'web', '--host', host, '--port', String(port)]
+  // 2026-12-11：远程访问时 dsh 的 Host/Origin 围栏只认回环，插件（如插件市场）会报
+  // 「这个请求来自不受信任的地址」。把对外域名声明成 trusted-host，远程打开也能用插件。
+  for (const th of trustedHosts()) args.push('--trusted-host', th)
   if (!openBrowser || cfg.OPEN_BROWSER !== '1') args.push('--no-open')
   const env = {
     ...process.env,
@@ -907,9 +931,10 @@ export async function restartLlm() {
 
 export async function startAll() {
   const results = {}
-  results.llm = await startLlm().catch(error => ({ error: error.message }))
-  // 4.2：dsh 走体检 + 自愈路径
+  // 2026-12-11（用户拍板）：dsh 先起——启动器就是围绕 dsh 做的，dsh 不依赖本地模型，云端立刻可用；
+  // 本地模型随后加载，加载期间也能用云端对话。
   results.dsh = await startDshResilient().catch(error => ({ error: error.message }))
+  results.llm = await startLlm().catch(error => ({ error: error.message }))
   return results
 }
 
