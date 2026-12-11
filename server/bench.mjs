@@ -33,6 +33,7 @@ import {
   DIRS, readConfig, sleep, listGgufNames, probeModel, ctxForModel,
   killProcessTree, tcpPortBusy, isRouterMode, mtpFor, autoMoeLayers, portHolderPids,
   resolveCtx, effectiveCpuMoe, mtpEnabled, getTotalVramMiB, kvQuantFactor, strataLaunchTarget,
+  STRATA_CMD, STRATA_HOME, STRATA_DATA,
 } from './core.mjs'
 import * as services from './services.mjs'
 import * as gpu from './gpu.mjs'
@@ -97,13 +98,9 @@ async function vramMiB() {
 const engines = []
 
 // ---------- Strata CLI 定位 ----------
-/** Strata 安装根目录：默认 LocalAppData\Programs\Strata，STRATA_HOME 可覆盖（便于测试与换装位置）。 */
-const STRATA_HOME = process.env.STRATA_HOME
-  || join(process.env.LOCALAPPDATA || join(process.env.USERPROFILE ?? '', 'AppData', 'Local'), 'Programs', 'Strata')
-/** strata.cmd（CLI 入口）路径；不存在 = 未安装。 */
-const STRATA_CMD = join(STRATA_HOME, 'control', 'bin', 'strata.cmd')
-/** Strata 的模型数据目录（pack/MTP/图片文件都在这），与 llama 的模型同放 models\（5.4.30 起）。 */
-const STRATA_DATA = process.env.STRATA_DATA || join(DIRS.models, 'strata')
+// 5.4.37 修：路径改由 core.mjs 统一解析（它 5.4.34 起优先用 vendor\strata，C 盘旧装位置只做兜底）。
+// 之前这里自己拼 %LOCALAPPDATA%\Programs\Strata，本机移装后 bench 仍指着 C 盘 → engineList 报 Strata「未安装」，
+// 模型页/测试与实际不符（test-strata-edge 硬编码路径掩盖了这个问题）。
 
 /** llama-server 启动参数（纯函数，便于自测）。
  *  5.1.7：`--load-mode` 真正下发——'none' = 不进 mmap（内存账本落 standby），'' = llama.cpp 默认 auto(mmap)。 */

@@ -12,7 +12,7 @@ import { spawnSync } from 'node:child_process'
 import { createRequire } from 'node:module'
 import net from 'node:net'
 
-export const LAUNCHER_VERSION = '5.4.32'
+export const LAUNCHER_VERSION = '5.4.38'
 
 const serverDir = dirname(fileURLToPath(import.meta.url))
 /** 根目录：默认取 server 上一级；DSH_LAUNCHER_ROOT 可覆盖（与传给 dsh 进程的同名变量一致，便于测试与外部发现）。 */
@@ -92,6 +92,17 @@ export const STRATA_CMD = join(STRATA_HOME, 'control', 'bin', 'strata.cmd')
 // 组件目录（control/引擎/python）也从启动器目录读：子进程继承 process.env，strata.py 认 STRATA_COMPONENTS_DIR。
 if (!process.env.STRATA_COMPONENTS_DIR && existsSync(STRATA_VENDOR_COMPONENTS)) {
   process.env.STRATA_COMPONENTS_DIR = STRATA_VENDOR_COMPONENTS
+}
+// CUDA JIT 缓存目录（2026-12-10 定位 Strata 秒崩的元凶）：
+//   Strata 的引擎是 portable 构建（BUILD.json ptx:true），每次启动要为 RTX 5090 现场 JIT 编译内核，
+//   默认缓存在 %LOCALAPPDATA%\NVIDIA\ComputeCache（C 盘）。C 盘被清理后该目录不存在，引擎每次重新编译，
+//   实测直接 0xC0000005 崩在 nvcuda64.dll（固定偏移）；把 CUDA_CACHE_PATH 指到启动器内可写目录后一次就起。
+//   注意：必须在启动器进程里设置——strata 子进程继承 process.env（services.mjs 里 env: {...process.env}）。
+{
+  const cudaCache = join(DIRS.data, 'cuda-cache')
+  try { mkdirSync(cudaCache, { recursive: true }) } catch { /* 占位失败就交给系统默认 */ }
+  if (!process.env.CUDA_CACHE_PATH) process.env.CUDA_CACHE_PATH = cudaCache
+  if (!process.env.CUDA_CACHE_MAXSIZE) process.env.CUDA_CACHE_MAXSIZE = '6442450944'
 }
 /** Strata 的模型数据目录（pack/PLE/视觉都在这），默认 D:\Strata-data。 */
 export const STRATA_DATA = process.env.STRATA_DATA || join(ROOT, 'models', 'strata')
@@ -218,13 +229,30 @@ export function localMaxTokens(ctx) {
 export function strataModelReadsPictures(id) {
   const split = strataSplitId(id)
   if (!split) return false
-  return /^(ud-|gsq-)/i.test(split.size)
+  return true // 5.4.37：.strata 构建（含 -custom-）经 control 补丁已能读图（--vision Vision.strata），不再只认 GGUF
 }
 
-/** Strata 写运行配置的目录（`strata launch` 把 strata-<id>.json 落在这，不在 STRATA_HOME 下）。 */
-export const STRATA_INSTALL = join(
-  process.env.LOCALAPPDATA || join(process.env.USERPROFILE ?? '', 'AppData', 'Local'),
-  'Strata', 'install')
+/** modlens 插件是否开着 autoRead（profile 里 modlens 条目的 config.autoRead）。
+ *  开着时本地模型一律声明 image 输入——图片经 dsh 准入后由 modlens 读成文字证据，
+ *  引擎看不了图也无妨（5.4.36，修「.strata 构建没法发送图片」）。 */
+export function modlensAutoRead() {
+  try {
+    const entry = readProfileEntry('modlens')
+    return entry?.config?.autoRead === true
+  } catch { return false }
+}
+
+/** Strata 写运行配置的目录（`strata launch` 把 strata-<id>.json 落在这，不在 STRATA_HOME 下）。
+ *  2026-12-10 修：原来硬编码 %LOCALAPPDATA%\Strata\install（C 盘）——C 盘一被清理这里的
+ *  运行配置就全没了，strataLaunchTarget() 认不出自定义构建的模型路径，启动器拼出
+ *  `launch --model <空> --family ...`，strata 秒退（argparse: argument --model: expected one argument），
+ *  再傻等 300s 超时。现优先用启动器自带的 vendor\strata\data\install（Strata 自己就写在这），
+ *  只有该目录不存在时才回落到旧的 C 盘位置。 */
+const STRATA_VENDOR_INSTALL = join(ROOT, 'vendor', 'strata', 'data', 'install')
+export const STRATA_INSTALL = process.env.STRATA_INSTALL
+  || (existsSync(STRATA_VENDOR_INSTALL)
+    ? STRATA_VENDOR_INSTALL
+    : join(process.env.LOCALAPPDATA || join(process.env.USERPROFILE ?? '', 'AppData', 'Local'), 'Strata', 'install'))
 
 /** 读一个 Strata 模型的运行配置（strata-<id>.json）；不存在或坏掉 → null。 */
 export function strataRunConfig(id) {
@@ -883,13 +911,21 @@ export function buildLlmPreset() {
   // 5.1.0：有实测记录的模型，ctx 用实测值（不再按公式）——与 perModelVram 同一数据源。
   let benchMap = null
   try { benchMap = JSON.parse(readFileSync(join(DIRS.models, 'vram-estimate.json'), 'utf8')) } catch { /* 无实测 */ }
+  // 5.4.33：per-model ctx 覆盖（models\ctx-override.json）优先于实测记录。
+  //   5.1.0 让 preset 用「实测 ctx」是为了别超出实测安全线，但 bench 的 ctx 只是**那次测试用的 ctx**
+  //   （27B 在 2026-12-08 只测了 32k），一旦写进记录就把运行时锁死在 32k：
+  //   Auto 选中 27B 后长会话直接被 llama 拒（实测 "54805 tokens exceeds the available context size
+  //   (32768)"）。所以要更大窗口时写覆盖文件，而不是去改 bench 记录。
+  let ctxOverride = {}
+  try { ctxOverride = JSON.parse(readFileSync(join(DIRS.models, 'ctx-override.json'), 'utf8')) } catch { /* 无覆盖 */ }
   const models = listGgufNames().map(name => {
     const p = join(DIRS.models, name)
     const id = name.replace(/\.gguf$/i, '')
     const b = benchMap?.[id]?.bench ?? null
+    const overrideCtx = Number(ctxOverride?.[id]) || 0
     return {
       name: id,
-      ctx: b?.ctx ? Number(b.ctx) : ctxForModel(p),
+      ctx: overrideCtx > 0 ? overrideCtx : (b?.ctx ? Number(b.ctx) : ctxForModel(p)),
       // 这个模型配套的视觉投影器（没配就是 null）——只写进它自己的节，不污染别的模型。
       mmproj: mmprojFor(p),
       // 5.1.3：MTP 投机解码草稿头（同样只写进它自己的节；草稿头必须与量化档精确匹配）。
@@ -1067,7 +1103,8 @@ export function syncSettings() {
         // 键名必须是 `input`：harness llm-pi-ai（openai-completions 路由）模型条目 schema 只认 input，
         // 写 inputModalities（llm-deepseek 时代遗留键）会被静默忽略 → 本地模型在运行中的 dsh 里全是纯文本
         // （4.5.0 起每次会话带图必 UNSUPPORTED_CONTENT，2026-10-06 定位）。
-        ...(mmprojFor(p) !== null ? { input: ['text', 'image'] } : {}),
+        // 5.4.36：modlens 开着 autoRead 时一律声明 image（图片由 modlens 读成文字，引擎看不了图也无妨）。
+        ...((mmprojFor(p) !== null || modlensAutoRead()) ? { input: ['text', 'image'] } : {}),
       }
     })
   } else {
@@ -1076,7 +1113,7 @@ export function syncSettings() {
         id,
         contextWindow: ctx,
         maxTokens: maxTok,
-        ...(mmprojFor() !== null ? { input: ['text', 'image'] } : {}),
+        ...((mmprojFor() !== null || modlensAutoRead()) ? { input: ['text', 'image'] } : {}),
       },
     ]
   }
@@ -1100,6 +1137,11 @@ export function syncSettings() {
     const strataCtx = rec?.engine === 'strata' && rec.alias === sm.id && Number(rec.ctx) > 0
       ? Number(rec.ctx)
       : ctx
+    // 5.4.36：modlens 开着 autoRead 时一律声明 image——图片经 dsh 准入后由 modlens
+    //   在 agent/pre-step 钩子里读成文字证据再交给模型，引擎看不了图也无妨（用户 2026-12-10
+    //   「没法发送」：.strata 构建不声明 image → dsh 把图直接替换成占位文字 → modlens 读不到）。
+    //   只有 modlens 关掉时才按模型类型决定（保持 5.4.25 的保守行为）。
+    const declareImage = modlensAutoRead() || strataModelReadsPictures(sm.id)
     localStrata = {
       displayName: 'Strata',
       api: 'openai-completions',
@@ -1112,7 +1154,7 @@ export function syncSettings() {
       // 5.4.29：`maxTokens` 不能再取满额（32768）——64K 窗口下它 + compaction 的 headroom 会超过窗口，
       //   切换模型时压缩直接失败（`reserves 32768 completion tokens and 65536 headroom tokens … leaving
       //   no pressure budget`）。这里取窗口的 1/8（64K → 8192），给压缩留出空间。
-      ...(strataModelReadsPictures(sm.id) ? { models: [{ id: sm.id, contextWindow: strataCtx, maxTokens: localMaxTokens(strataCtx), input: ['text', 'image'] }] }
+      ...(declareImage ? { models: [{ id: sm.id, contextWindow: strataCtx, maxTokens: localMaxTokens(strataCtx), input: ['text', 'image'] }] }
         : { models: [{ id: sm.id, contextWindow: strataCtx, maxTokens: localMaxTokens(strataCtx) }] }),
     }
   }
@@ -1191,7 +1233,12 @@ export function syncSettings() {
     const routingStrata = llmEngine() === 'strata' && localStrata !== null
     const wantProvider = routingStrata ? 'local-strata' : 'local-llama'
     const poolFirst = Array.isArray(tLocal.pool) ? tLocal.pool[0]?.id : null
-    const wantName = routingStrata ? sm.id : (poolFirst ?? tLocal.name)
+    // 2026-12-10 修：引擎=llama 时原来取 poolFirst（池子第一条），而池子第一条
+    // 正是 Strata 的 35B → 写进 local-llama 下就成了「provider local-llama has no
+    // configured model qwen4-…」，Auto 整组加载失败（用户看到「Auto 又没了」）。
+    // 应该取 llama 实际有的模型：llamaModels[0]（router 模式 = models\ 里的 gguf）
+    // 或当前运行模型 id，最后才退回池子第一条。
+    const wantName = routingStrata ? sm.id : (llamaModels.some(m => m.id === id) ? id : (llamaModels[0]?.id ?? (id || poolFirst || tLocal.name)))
     // 5.4.28：**pool 也要跟着换**（用户 2026-12-09「无法切换本地模型」）。
     //   dsh-tasks 用 pool[].id 去匹配服务器 `/v1/models` 自报的 id；换了模型（如 .strata → GGUF）后
     //   池里还是旧 id（`Qwen4-35B-A3B-Uncensored-Q4_K_M`，已删）→ 匹配不上 → Auto 组没有本候选 → 切不过去。

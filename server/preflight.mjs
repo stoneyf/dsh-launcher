@@ -158,7 +158,7 @@ export function findDuplicateIds(text) {
 export function checkHarness() {
   const bin = join(DIRS.harness, 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js')
   if (!existsSync(bin)) {
-    return { id: 'harness', level: LEVEL.FATAL, ok: false, title: 'Harness 本体缺失', detail: `找不到 ${bin}`, fix: '需运行 setup.bat 重新安装 Harness' }
+    return { id: 'harness', level: LEVEL.FATAL, ok: false, title: 'Harness 本体缺失', detail: `找不到 ${bin}`, fix: '点主页「安装 Harness（必需）」一键装（首次启动向导）' }
   }
   let version = ''
   try { version = readJson(join(DIRS.harness, 'node_modules', '@deepseek-ai', 'dsh', 'package.json')).version } catch { /* 忽略 */ }

@@ -538,10 +538,16 @@ route('POST', /^\/api\/harness\/open$/, (req, res) => {
 })
 
 route('GET', /^\/api\/versions$/, (req, res) => sendJson(res, 200, versions.versionSummary()))
-route('POST', /^\/api\/update\/(harness|llama|node|launcher)\/check$/, async (req, res, m) => {
-  try { sendJson(res, 200, await versions.checkUpdate(m[1])) } catch (error) { sendError(res, 502, error.message) }
+route('GET', /^\/api\/versions\/strata$/, async (req, res) => {
+  try { sendJson(res, 200, await versions.strataVersionInfo()) } catch (error) { sendError(res, 502, error.message) }
 })
-route('POST', /^\/api\/update\/(harness|llama|node|launcher)\/update$/, async (req, res, m) => {
+route('POST', /^\/api\/update\/(harness|llama|node|launcher|strata)\/check$/, async (req, res, m) => {
+  try {
+    if (m[1] === 'strata') return sendJson(res, 200, await versions.strataVersionInfo())
+    sendJson(res, 200, await versions.checkUpdate(m[1]))
+  } catch (error) { sendError(res, 502, error.message) }
+})
+route('POST', /^\/api\/update\/(harness|llama|node|launcher|strata)\/update$/, async (req, res, m) => {
   // 更新可能耗时数分钟：立即返回 202，异步执行，进度与结果走 SSE。
   if (versions.isUpdateRunning()) return sendError(res, 409, '已有更新任务进行中，请稍候。')
   sendJson(res, 202, { started: true })

@@ -2,6 +2,19 @@
 
 本地图形化启动器：一键管理 DeepSeek Harness（dsh）+ 本地大模型（llama.cpp）+ 下载任务，Electron 桌面窗口（可回退纯 Node 浏览器模式）。
 
+## 从零安装（新机器）
+
+仓库里**只有源码**（`server\ gui\ electron\ test\ scripts\` + exe/bat/README），运行时组件按需自动装，全部落在启动器目录内：
+
+1. **解压 → 双击 `dsh-launcher.exe`**（或 `launcher.bat`）。缺 `runtime\node` 时自动下载便携 Node（约 36MB，npmmirror 优先、nodejs.org 兜底），窗口可能要等十几秒，属正常。
+2. 界面打开后，主页提示条若显示「安装 Harness（必需）」，**点它**——从镜像装 dsh（约 1~3 分钟），这是唯一必装组件。
+3. 想用本地模型：到「模型」页下载/导入；不想下也能用云端模型。
+4. 点「一键启动」。首次启动 dsh 会自动初始化 profile。
+
+可选组件（不装不影响云端使用）：llama.cpp（「维护」页版本管理）、Strata（同上，包较大）、模型文件（「模型」页）。
+
+排查：`logs\bootstrap.log` 记录 Node 自动安装过程；`--bootstrap-only` 可单独跑这一步。
+
 ## 项目结构与依赖（重要：这些不能随便移动）
 
 > **原则（2026-12-10 用户拍板）**：启动器需要的一切都必须放在 `D:\dsh-launcher` 里面，不要放到 `C:\Users\...`、其它盘或系统目录。外部路径一旦被当垃圾清理掉，启动器 / 插件 / 模型会整体起不来（2026-12-10 因此崩过一次，见 5.4.31）。
@@ -58,6 +71,34 @@
 
 ## 更新日志
 
+### 5.4.38
+- **首次启动即可自动装齐（新机器可用性）**：`dsh-launcher.exe` 发现 `runtime\node` 缺失时，自动从 npmmirror（国内 0.5s 响应）→ nodejs.org 兜底下载便携 Node 并解压自检，全部落在启动器目录内；装完后按原逻辑拉起 Electron 或 Node 模式。新增 `--bootstrap-only` 诊断参数（只装 Node，写 `logs\bootstrap.log` 后退出）。
+- **主页首启向导装 Harness**：缺 Harness 时主页提示条出现「安装 Harness（必需）」按钮，点一下走维护页同一个更新接口（异步 + 进度），装完自动刷新。预检里那句指向不存在的 `setup.bat` 的提示改成指向这个按钮。
+- **实测**：干净 clone → 删除 runtime → 运行 exe → 7 秒装好 Node（36MB）→ 界面起来 → 点按钮 56 秒装好 Harness（0.2.3-alpha.4）→ 启动 dsh 成功（profile 自动初始化，GUI 在 3180 有响应）。llama / Strata / 模型仍为可选，不装也能用云端。
+- selftest 241/0。
+
+### 5.4.37
+- **修 Strata 模型状态误报**：`bench.mjs` 自己拼了一份 Strata 安装路径（`%LOCALAPPDATA%\Programs\Strata`），与 `core.mjs` 5.4.34 起优先 `vendor\strata` 的做法不一致 → 模型页/引擎列表把已装的 Strata 显示成「未安装」。现在统一从 `core.mjs` 导入 `STRATA_CMD / STRATA_HOME / STRATA_DATA`（单一真相源）。
+- **测试去硬编码**：`test-strata-edge.mjs` 原来断言里写死 `C:\Users\10501\...\strata.cmd`，换机器必假失败；改为用 `strataInstalled()`。
+- selftest 241/0、strata-edge 45/0。
+
+### 5.4.36
+- **修「图片没法发送」**：`.strata` 构建的模型不声明 image 输入 → dsh 在 adapter 层直接把图片替换成占位文字（`[image omitted because this model accepts text only]`）→ modlens 的 autoRead 钩子根本看不到图。现在 modlens 开着 autoRead 时，本地模型（Strata + llama）**一律声明 `input: ['text','image']`**，图片通过准入后由 modlens 读成文字证据交给模型；modlens 关掉时保持 5.4.25 的按模型类型决定。
+- selftest 241/0。
+
+### 5.4.35
+- **维护页新增 Strata 版本管理**：显示已装引擎（qwen / q4_lite）与 Control 版本、feed 里的最新版；[检查更新] 实时对比官方 feed，[更新到最新] 跑 `strata update --force --yes --stop-model --start-again`（下载 + 验签 + 试启动，失败自动回滚，进度进更新日志区）。后端 `GET /api/versions/strata`、`POST /api/update/strata/check|update`。
+- selftest 241/0；`server\test-strata-edge.mjs` 45/45。
+
+### 5.4.34
+- **修 Strata 引擎秒崩（`0xC0000005` 崩在 `nvcuda64.dll`）**：真因是 **CUDA JIT 编译缓存**。Strata 引擎是 portable 构建（PTX），每次启动要为显卡现场编译内核，默认缓存 `%LOCALAPPDATA%\NVIDIA\ComputeCache`（C 盘）；C 盘被清理后该目录不存在 → 每次重新 JIT → 崩。启动器现在把 `CUDA_CACHE_PATH` 固定到 `data\cuda-cache`（并给 6GB 上限），strata 子进程继承后一次即可启动。实测：修复前后同一命令「必崩 → 正常 ready」。
+- **修 Strata 运行配置路径还指着 C 盘**：`STRATA_INSTALL` 改为优先 `vendor\strata\data\install`（`strata launch` 实际写在这）。
+- **修 syncSettings 把池子第一条（35B）写进 `local-llama`**：引擎是 llama.cpp 时改用实际模型 id，否则 Auto 整组加载失败（用户看到「Auto 又没了」）。
+- 配合 dsh-tasks 0.3.8（面板「本地引擎」切换按钮）。
+- selftest 241/0；`server\test-strata-edge.mjs` 45/45。
+### 5.4.33
+- **修 Auto 跑不了 27B（长会话被 llama 拒）**：router 的逐模型 ctx 原来「有实测记录就用实测 ctx」，而 27B 的实测记录是 2026-12-08 用 32768 测的 → preset.ini 把运行时窗口锁死 32k，Auto 选中 27B 后 54805 token 的会话直接被拒（`request exceeds the available context size (32768)`）。新增 `models\ctx-override.json` 逐模型覆盖，优先级高于实测记录；27B 设为 262144（按 `estimateVram` 估 28466MiB / 32607，余 4.1GB）。
+- selftest 241/0。
 ### 5.4.32
 - **插件用户级状态目录收进启动器**：`MEOW_MEMORY_HOME`（meow-memory）、`BSK_HOME`（browser-skill 的 bsk）、`MODLENS_HOME`（modlens，插件原硬编码 `~/.modlens`，已打两行补丁）统一指向 `D:\dsh-launcher\data\`，由 core.mjs 设置、dsh 子进程继承；C 盘 `.dsh-meow`/`.bsk`/`.modlens` 已迁移删除。
 - **bsk daemon 交给计划任务托管**：它必须跑在 agent 命令的 Job 之外（否则 detach 报 os error 5），新增 ONLOGON 任务 `DSH bsk Daemon` 跑 `scripts\bsk-daemon.cmd`；启动器启动时用 `ensureBskDaemon()` 顺手 Run 一次。

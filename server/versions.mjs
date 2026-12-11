@@ -5,7 +5,7 @@
 import { EventEmitter } from 'node:events'
 import { existsSync, readFileSync, writeFileSync, renameSync, rmSync, mkdirSync, readdirSync, statSync, openSync, readSync, closeSync } from 'node:fs'
 import { join } from 'node:path'
-import { DIRS, ROOT, run, nodeExe, npmCli, backupDirs, logPath, readConfig } from './core.mjs'
+import { DIRS, ROOT, run, nodeExe, npmCli, backupDirs, logPath, readConfig, STRATA_CMD, STRATA_HOME, strataInstalled } from './core.mjs'
 import { downloadTo, rankRoutes } from './downloads.mjs'
 import { extractZip } from './zip-utils.mjs'
 import { stopDsh, stopLlm, dshStatus, llmStatus } from './services.mjs'
@@ -521,6 +521,119 @@ function rollbackDir(dirName, backupPrefix) {
   return backup
 }
 
+// ---------- Strata（引擎 / Control 版本管理） ----------
+
+/** 跑一次 strata CLI 命令并解析 JSON 输出。 */
+async function strataJson(args, timeoutMs = 120000) {
+  const { spawn } = await import('node:child_process')
+  return await new Promise((resolve, reject) => {
+    const proc = spawn(STRATA_CMD, args, { cwd: STRATA_HOME, windowsHide: true, shell: true })
+    let out = ''
+    let err = ''
+    const timer = setTimeout(() => { try { proc.kill() } catch { /* 已退出 */ } }, timeoutMs)
+    proc.stdout.on('data', (d) => { out += d })
+    proc.stderr.on('data', (d) => { err += d })
+    proc.on('close', (code) => {
+      clearTimeout(timer)
+      const text = (out + err).trim()
+      // CLI 可能先打印若干行再输出 JSON：取最后一个以 { 开头的行
+      const lines = text.split(/\r?\n/)
+      for (let i = lines.length - 1; i >= 0; i -= 1) {
+        const t = lines[i].trim()
+        if (t.startsWith('{')) {
+          try { resolve(JSON.parse(t)); return } catch { /* 继续往前找 */ }
+        }
+      }
+      reject(new Error(`strata ${args.join(' ')} 无 JSON 输出（exit ${code}）：${text.slice(0, 300)}`))
+    })
+    proc.on('error', (e) => { clearTimeout(timer); reject(e) })
+  })
+}
+
+/** Strata 版本摘要：已装引擎/Control + feed 提供的最新版。 */
+export async function strataVersionInfo() {
+  if (!strataInstalled()) return { installed: false }
+  let engines = null
+  let check = null
+  let error = null
+  try { engines = await strataJson(['components', 'engines', '--output', 'json'], 60000) } catch (e) { error = e?.message ?? String(e) }
+  try { check = await strataJson(['update', '--check', '--output', 'json'], 90000) } catch { /* feed 拉不到不影响已装信息 */ }
+  const installedEngines = []
+  for (const fam of engines?.families ?? []) {
+    for (const eng of fam.engines ?? []) {
+      installedEngines.push({
+        family: eng.family ?? fam.family ?? null,
+        version: eng.version ?? null,
+        backend: eng.backend ?? null,
+        variant: eng.variant ?? null,
+        bytes: eng.bytes ?? null,
+        active: eng.active === true,
+        running: eng.running === true,
+      })
+    }
+  }
+  const shapeEngines = (check?.shape_engines ?? []).map((s) => ({
+    shape: s.shape ?? null,
+    component: s.component ?? null,
+    installed: s.installed ?? null,
+    offered: s.offered ?? null,
+    status: s.status ?? null,
+  }))
+  const control = check?.control ? { installed: check.control.installed ?? null, offered: check.control.offered ?? null, status: check.control.status ?? null } : null
+  const feed = check?.feed ? { sequence: check.feed.sequence ?? null, channel: check.feed.channel ?? null, source: check.feed.source ?? null } : null
+  const engineOffered = check?.engine?.offered ? { version: check.engine.offered.version ?? null, status: check.engine.status ?? null } : null
+  // updateAvailable 只比「同族」：engineOffered 是 qwen 通用引擎，不能拿它跟 q4_lite 形状引擎比版本。
+  const qwenEngine = installedEngines.find(e => e.family === 'qwen')
+  const engineUpdate = !!(engineOffered?.version && qwenEngine && engineOffered.version !== qwenEngine.version)
+  const controlUpdate = !!(control && control.offered && control.installed && control.offered !== control.installed)
+  const shapeUpdate = shapeEngines.some(s => s.offered && s.installed && s.offered !== s.installed)
+  return {
+    installed: true,
+    error,
+    feed,
+    installedEngines,
+    shapeEngines,
+    control,
+    engineOffered,
+    updateAvailable: engineUpdate || controlUpdate || shapeUpdate,
+  }
+}
+
+/** 更新 Strata：下载 + 验签 + 试启动（失败自动回滚），进度走 updateEvents。 */
+export async function updateStrata() {
+  if (!strataInstalled()) throw new Error('Strata 未安装')
+  if (updateRunning) throw new Error('已有更新任务进行中，请稍候。')
+  updateRunning = true
+  emit('strata', '开始更新 Strata（下载 + 验签 + 试启动）……')
+  try {
+    const { spawn } = await import('node:child_process')
+    const args = ['update', '--force', '--yes', '--stop-model', '--start-again', '--output', 'json']
+    const proc = spawn(STRATA_CMD, args, { cwd: STRATA_HOME, windowsHide: true, shell: true })
+    let out = ''
+    const result = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => { try { proc.kill() } catch { /* 已退出 */ } }, 1800000)
+      proc.stdout.on('data', (d) => {
+        out += d
+        for (const line of String(d).split(/\r?\n/)) {
+          const t = line.trim()
+          if (t && !t.startsWith('{')) emit('strata', t)
+        }
+      })
+      proc.stderr.on('data', (d) => {
+        const t = String(d).trim()
+        if (t) emit('strata', t, 'error')
+      })
+      proc.on('close', (code) => { clearTimeout(timer); resolve({ code, out }) })
+      proc.on('error', (e) => { clearTimeout(timer); reject(e) })
+    })
+    if (result.code !== 0) throw new Error(`strata update 退出码 ${result.code}：${result.out.slice(-400)}`)
+    emit('strata', '更新完成。')
+    return { ok: true }
+  } finally {
+    updateRunning = false
+  }
+}
+
 export async function updateComponent(component) {
   if (updateRunning) throw new Error('已有更新任务进行中，请稍候。')
   updateRunning = true
@@ -532,6 +645,7 @@ export async function updateComponent(component) {
       const { updateLauncher } = await import('./launcher-update.mjs')
       return await updateLauncher()
     }
+    if (component === 'strata') return await updateStrata()
     throw new Error(`未知组件：${component}`)
   } finally {
     updateRunning = false
@@ -574,6 +688,7 @@ const COMPONENT_NOTES = {
   harness: { label: 'dsh 版本说明', url: 'https://www.npmjs.com/package/@deepseek-ai/dsh' },
   llama: { label: 'llama.cpp 版本说明', url: 'https://github.com/ggml-org/llama.cpp/releases' },
   node: { label: 'Node.js 版本说明', url: 'https://nodejs.org/en/blog/release' },
+  strata: { label: 'Strata 发布页', url: 'https://github.com/Niko1221/Strata/releases' },
 }
 
 /** 某组件的版本说明入口（release 页 / 包页）。 */

@@ -1,5 +1,5 @@
 {
-    "version":  "5.4.32",
-    "notes":  "5.4.32：① 插件用户级状态目录收进启动器（MEOW_MEMORY_HOME/BSK_HOME/MODLENS_HOME → data 下），C 盘 .dsh-meow/.bsk/.modlens 已迁移删除；② bsk daemon 改由计划任务托管（必须跑在 agent Job 之外），core.mjs 新增 ensureBskDaemon()，启动器启动时自动确保；③ preflight 新增 plugin-paths 检查（静态扫插件里的 homedir/APPDATA 引用）+ 修复 profile-patch-dupids 误报（只查顶层 id）；④ README 增加「插件准入规则」7 条；selftest 241/0。",
-    "url":  "https://github.com/stoneyf/dsh-launcher/releases/download/v5.4.32/launcher-v5.4.32.zip"
+    "version":  "5.4.38",
+    "notes":  "首次启动自动装齐（新机器可用性）：\n- dsh-launcher.exe 缺 runtime\\node 时自动下载便携 Node（npmmirror 优先、nodejs.org 兜底），全部落在启动器目录内；新增 --bootstrap-only 诊断参数\n- 主页首启向导新增「安装 Harness（必需）」一键安装（复用维护页更新接口，异步+进度）\n- 预检提示不再指向不存在的 setup.bat\n- 修 Strata 引擎状态误报（bench.mjs 统一从 core.mjs 取路径）+ 测试去硬编码\n- README 新增「从零安装（新机器）」章节\n实测：干净 clone → 7 秒装好 Node → 56 秒装好 Harness → dsh 启动成功（profile 自动初始化）。selftest 241/0。",
+    "url":  "https://github.com/stoneyf/dsh-launcher/releases/download/v5.4.38/launcher-v5.4.38.zip"
 }

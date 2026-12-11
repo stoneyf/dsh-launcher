@@ -58,6 +58,7 @@
       <div id="home-onboard" class="onboard hidden">
         <b>开始使用</b> <span class="onboard-steps"></span>
         <div class="onboard-actions">
+          <button class="btn btn-sm btn-primary hidden" id="btn-onboard-harness">安装 Harness（必需）</button>
           <button class="btn btn-sm btn-primary" id="btn-onboard-models">去模型页</button>
           <button class="btn btn-sm" id="btn-onboard-start">一键启动</button>
         </div>
@@ -335,6 +336,20 @@
       <div id="diag-list" class="diag-list">加载中……</div>
       <div class="section-title">版本管理</div>
       <div id="version-table" class="version-table"></div>
+      <div class="section-title">Strata 版本</div>
+      <div class="version-row">
+        <span class="name">Strata</span>
+        <span class="ver" id="strata-version-info">—</span>
+        <span class="msg" id="strata-msg"></span>
+        <div class="actions">
+          <button class="btn btn-sm" id="btn-strata-check">检查更新</button>
+          <button class="btn btn-sm" id="btn-strata-update">更新到最新</button>
+        </div>
+      </div>
+      <details class="changelog">
+        <summary>Strata 版本说明</summary>
+        <p><a href="https://github.com/Niko1221/Strata/releases" target="_blank" rel="noopener">github.com/Niko1221/Strata/releases ↗</a>（更新 = 下载新引擎 + 验签 + 试启动，失败自动回滚）</p>
+      </details>
       <div class="section-title">启动器版本</div>
       <div class="version-row">
         <span class="name">启动器 V5</span>

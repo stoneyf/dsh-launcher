@@ -233,16 +233,24 @@ function renderHome() {
       : activeModel ? ggufBase(activeModel.name) : (installedCount ? '未加载' : '未安装')
   }
   if (quickCount) quickCount.textContent = `${installedCount} 个`
-  // 首启引导：没有模型文件、或服务全停时才提示（原来按 activeModel 判断，router 模式下恒为 null → 有模型也在催下载）
+  // 首启引导（5.4.38）：Harness 是核心，缺了优先提示一键安装；其余组件按需（模型可跳过）
   const onboard = $('#home-onboard')
+  const harnessMissing = !v || !v.harness || v.harness.current === '未安装'
   const servicesOff = !status.services.llm.running && !status.services.dsh.running
-  if (installedCount === 0 || servicesOff) {
+  const onboardHarness = $('#btn-onboard-harness')
+  if (harnessMissing) {
+    onboard.querySelector('.onboard-steps').textContent = '① 先装 Harness（必需，约 1~3 分钟）→ ② 本地模型可选，去「模型」页 → ③ 一键启动'
+    if (onboardHarness) onboardHarness.classList.remove('hidden')
+    onboard.classList.remove('hidden')
+  } else if (installedCount === 0 || servicesOff) {
     const steps = []
-    if (installedCount === 0) steps.push('① 到「模型」页导入本地模型')
+    if (installedCount === 0) steps.push('① 到「模型」页导入本地模型（用云端可跳过）')
     if (servicesOff) steps.push('② 点击下方「一键启动」')
     onboard.querySelector('.onboard-steps').textContent = steps.join('　')
+    if (onboardHarness) onboardHarness.classList.add('hidden')
     onboard.classList.remove('hidden')
   } else {
+    if (onboardHarness) onboardHarness.classList.add('hidden')
     onboard.classList.add('hidden')
   }
 }
@@ -1420,6 +1428,78 @@ function renderMaintain() {
     })
     table.appendChild(row)
   }
+  renderStrataVersion()
+}
+
+// ---------- Strata 版本管理 ----------
+let strataCache = null
+
+function renderStrataVersion() {
+  const info = $('#strata-version-info')
+  const msg = $('#strata-msg')
+  if (!info) return
+  if (!strataCache) { info.textContent = '加载中……'; return }
+  if (!strataCache.installed) { info.textContent = '未安装'; msg.textContent = ''; return }
+  const parts = []
+  for (const e of strataCache.installedEngines ?? []) {
+    const fam = e.family === 'shape:q4_lite' ? 'q4_lite 引擎' : 'qwen 引擎'
+    parts.push(`${fam} ${e.version}${e.running ? '（运行中）' : ''}`)
+  }
+  if (strataCache.control?.installed) parts.push(`Control ${strataCache.control.installed}`)
+  info.innerHTML = parts.length ? `当前 <b>${esc(parts.join(' · '))}</b>` : '当前 <b>—</b>'
+  if (strataCache.updateAvailable) {
+    const offered = []
+    if (strataCache.engineOffered?.version) offered.push(`引擎 ${strataCache.engineOffered.version}`)
+    for (const s of strataCache.shapeEngines ?? []) {
+      if (s.offered && s.installed && s.offered !== s.installed) offered.push(`${s.component ?? s.shape} ${s.offered}`)
+    }
+    if (strataCache.control?.offered && strataCache.control.installed && strataCache.control.offered !== strataCache.control.installed) {
+      offered.push(`Control ${strataCache.control.offered}`)
+    }
+    msg.innerHTML = `<span class="ver-new">有新版本：${esc(offered.join('、'))}</span>`
+  } else {
+    msg.innerHTML = '<span class="muted">已是最新</span>'
+  }
+}
+
+async function loadStrataVersion() {
+  try {
+    strataCache = await api('GET', '/api/versions/strata')
+  } catch (error) {
+    strataCache = { installed: false, error: error.message }
+  }
+  renderStrataVersion()
+}
+
+async function strataCheckUpdate() {
+  const msg = $('#strata-msg')
+  if (msg) msg.textContent = '正在检查……'
+  await loadStrataVersion()
+}
+
+async function strataDoUpdate() {
+  const msg = $('#strata-msg')
+  if (msg) msg.textContent = '更新中（下载 + 验签 + 试启动，可能几分钟）……'
+  appendUpdateLog('[Strata] 开始更新……')
+  try {
+    await api('POST', '/api/update/strata/update', {})
+    // 轮询直到更新事件结束（isUpdateRunning 由后端 409 表达；这里简单轮询版本信息）
+    for (let i = 0; i < 120; i += 1) {
+      await new Promise(r => setTimeout(r, 5000))
+      try {
+        const info = await api('GET', '/api/versions/strata')
+        strataCache = info
+        renderStrataVersion()
+        if (!info.updateAvailable) break
+      } catch { /* 更新中可能短暂查不到 */ }
+    }
+    appendUpdateLog('[Strata] 更新完成')
+    if (msg) msg.textContent = ''
+    await refreshStatus()
+  } catch (error) {
+    appendUpdateLog(`[Strata] 更新失败：${error.message}`)
+    if (msg) msg.textContent = `失败：${error.message}`
+  }
 }
 
 function appendUpdateLog(line) {
@@ -1517,6 +1597,13 @@ function bindLauncherUpdate() {
       sel.value = cur
     }
   })
+  // Strata 版本管理
+  $('#btn-strata-check')?.addEventListener('click', strataCheckUpdate)
+  $('#btn-strata-update')?.addEventListener('click', async () => {
+    if (!confirm('更新 Strata？会先停掉正在跑的模型，下载新引擎并验签试启动（失败自动回滚），完成后自动恢复。')) return
+    await strataDoUpdate()
+  })
+  loadStrataVersion()
 }
 
 // ---------- 事件绑定 ----------
@@ -1530,6 +1617,34 @@ function bindEvents() {
   })
   $('#btn-onboard-models').addEventListener('click', () => goPage('models'))
   $('#btn-onboard-start').addEventListener('click', startAll)
+  // 5.4.38：首启一键安装 Harness —— 复用维护页同一个更新接口（异步 202 + SSE 进度）
+  const btnHarness = $('#btn-onboard-harness')
+  if (btnHarness) {
+    btnHarness.addEventListener('click', async () => {
+      btnHarness.disabled = true
+      btnHarness.textContent = '正在安装 Harness…'
+      notice('正在安装 Harness（从镜像下载，约 1~3 分钟，页面别关）…')
+      try { await api('POST', '/api/update/harness/update', {}) } catch (e) { notice(e.message, true); btnHarness.disabled = false; btnHarness.textContent = '安装 Harness（必需）'; return }
+      // 轮询状态，装完自动刷新页面数据
+      let done = false
+      for (let i = 0; i < 150; i++) {
+        await new Promise(r => setTimeout(r, 2000))
+        try {
+          const s = await api('GET', '/api/status')
+          const cur = s?.versions?.harness?.current
+          if (cur && cur !== '未安装') {
+            done = true
+            notice('Harness 已安装：' + cur)
+            break
+          }
+        } catch { /* 继续等 */ }
+      }
+      if (!done) notice('Harness 安装超时，请到「维护」页看进度/重试', true)
+      btnHarness.disabled = false
+      btnHarness.textContent = '安装 Harness（必需）'
+      await refreshStatus()
+    })
+  }
   $('#btn-start-all').addEventListener('click', startAll)
   $('#btn-stop-all').addEventListener('click', stopAll)
   $('#btn-llm-start').addEventListener('click', async () => {

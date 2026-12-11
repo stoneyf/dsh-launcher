@@ -1,8 +1,7 @@
 // Strata 适配器单元测（2026-12-08 补：strataSplitId / strataSizeFromFile 两个新坑）
 // 5.4.11 补：自定义构建（id 带 -custom-）要走 --model-path，见 strataLaunchTarget
-import { existsSync } from 'node:fs'
 import { buildStrataArgs, strataFamily, strataSplitId, strataSizeFromFile } from './bench.mjs'
-import { strataLaunchTarget } from './core.mjs'
+import { strataLaunchTarget, strataInstalled } from './core.mjs'
 
 let pass = 0, fail = 0
 const t = (name, got, want) => {
@@ -87,7 +86,9 @@ t('args(custom): 仍带 --context', a5[a5.indexOf('--context') + 1], '131072')
 const engines = (await import('./bench.mjs')).engineList()
 const st = engines.find(e => e.id === 'strata')
 t('engineList 含 strata', st !== undefined, true)
-t('engineList strata.installed 与文件一致', st?.installed, existsSync('C:\\Users\\10501\\AppData\\Local\\Programs\\Strata\\control\\bin\\strata.cmd'))
+// 不写死安装路径（5.4.37 修）：换到别人的机器上 C 盘路径必然不同，这条会假失败。
+// 断言改成「bench.engineList 与实际安装判断一致」——两处各自解析 STRATA_CMD，能抓出路径漂移。
+t('engineList strata.installed 与 core.strataInstalled() 一致', st?.installed, strataInstalled())
 t('engineList 含 llamacpp', engines.some(e => e.id === 'llamacpp'), true)
 
 console.log(fail === 0 ? `\n全部通过：${pass} 条` : `\n${fail} 失败 / ${pass} 通过`)
