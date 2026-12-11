@@ -17,8 +17,7 @@ import {
   tcpPortBusy, freePortAfter, sleep, portHolderPids, waitPortFree, resolveCtx,
   isRouterMode, listGgufNames, writeLlmRun, clearLlmRun, runningLlmRun, buildLlmPreset,
   readProfileEntry,
-  llmEngine, strataInstalled, strataModelId, strataSplitId, strataLaunchTarget, STRATA_CMD, STRATA_HOME, STRATA_DATA,
-} from './core.mjs'
+  llmEngine, strataInstalled, strataModelId, strataSplitId, strataLaunchTarget, STRATA_CMD, STRATA_HOME, STRATA_DATA, strataEnv } from './core.mjs'
 import { runChecks, preflight, disablePlugins, quarantineBrokenSessions } from './preflight.mjs'
 
 const state = { llm: null, dsh: null }
@@ -466,7 +465,7 @@ async function startLlmStrata(cfg) {
     // `mtp-inventory.json` 里记着**下载源**（repo 全 URL），源不同 Strata 就认为「这份 inventory 不是本源的」
     // → 重新读 28 个分片的 header 才能开始，hf-mirror 慢时会卡在 `Waiting for hf-mirror.com to answer`。
     // 所以启动器也带同一个源（ModelScope 实测 15~20MB/s，hf-mirror 只有 0.3MB/s）。
-    env: { ...process.env, STRATA_SOURCE: strataSource() },
+    env: strataEnv({ STRATA_SOURCE: strataSource() }),   // 5.4.39: LOCALAPPDATA 指到启动器内，C 盘不再写
   })
   proc.stdout.pipe(openLog('llm.out.log'))
   proc.stderr.pipe(openLog('llm.err.log'))

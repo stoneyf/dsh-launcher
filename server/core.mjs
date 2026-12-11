@@ -12,7 +12,7 @@ import { spawnSync } from 'node:child_process'
 import { createRequire } from 'node:module'
 import net from 'node:net'
 
-export const LAUNCHER_VERSION = '5.4.38'
+export const LAUNCHER_VERSION = '5.4.39'
 
 const serverDir = dirname(fileURLToPath(import.meta.url))
 /** 根目录：默认取 server 上一级；DSH_LAUNCHER_ROOT 可覆盖（与传给 dsh 进程的同名变量一致，便于测试与外部发现）。 */
@@ -89,6 +89,15 @@ export const STRATA_HOME = process.env.STRATA_HOME
     ? STRATA_VENDOR_APP
     : join(process.env.LOCALAPPDATA || join(process.env.USERPROFILE ?? '', 'AppData', 'Local'), 'Programs', 'Strata'))
 export const STRATA_CMD = join(STRATA_HOME, 'control', 'bin', 'strata.cmd')
+/** Strata 的「用户数据」根（它把 launch/runtime 日志写死在 %LOCALAPPDATA%\Strata，没有配置项）。
+ *  2026-12-11：spawn strata 时把 LOCALAPPDATA 指到这里，C 盘不再被写。
+ *  只覆盖 strata 子进程——启动器自身进程的 LOCALAPPDATA 不动（会影响 dsh / 插件缓存）。 */
+export const STRATA_LOCALAPPDATA = process.env.STRATA_LOCALAPPDATA || join(ROOT, 'vendor', 'strata', 'data', 'localappdata')
+try { mkdirSync(STRATA_LOCALAPPDATA, { recursive: true }) } catch { /* 建不出来就交给原路径 */ }
+/** strata 子进程的环境：LOCALAPPDATA 指向启动器内目录，其余沿用当前环境。 */
+export function strataEnv(extra) {
+  return { ...process.env, LOCALAPPDATA: STRATA_LOCALAPPDATA, ...(extra || {}) }
+}
 // 组件目录（control/引擎/python）也从启动器目录读：子进程继承 process.env，strata.py 认 STRATA_COMPONENTS_DIR。
 if (!process.env.STRATA_COMPONENTS_DIR && existsSync(STRATA_VENDOR_COMPONENTS)) {
   process.env.STRATA_COMPONENTS_DIR = STRATA_VENDOR_COMPONENTS

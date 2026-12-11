@@ -71,6 +71,11 @@
 
 ## 更新日志
 
+### 5.4.39
+- **Strata 的用户数据从 C 盘搬到启动器目录**：strata 把运行配置、日志写死在 `%LOCALAPPDATA%\Strata`，没有配置项可改；现在启动引擎时给子进程覆盖 `LOCALAPPDATA` 到 `vendor\strata\data\localappdata`，C 盘不再被写（旧数据已迁移，C 盘残留已删）。只覆盖 strata 子进程，不影响 dsh / 插件的缓存位置。
+- **修「读图又失效了」**：`strata launch` 每次重写运行配置时会按「构建名是否官方」判断能否看图——自定义构建（`-custom-`）认不出 → `vision_ready(None)=False` → `--vision` 被删掉。现在认不出时改问引擎自报能力（`--features` 的 `vision=1`），读图恢复正常（实测 200，答「红色背景上有一个蓝色的圆形」）。
+- selftest 241/0。
+
 ### 5.4.38
 - **首次启动即可自动装齐（新机器可用性）**：`dsh-launcher.exe` 发现 `runtime\node` 缺失时，自动从 npmmirror（国内 0.5s 响应）→ nodejs.org 兜底下载便携 Node 并解压自检，全部落在启动器目录内；装完后按原逻辑拉起 Electron 或 Node 模式。新增 `--bootstrap-only` 诊断参数（只装 Node，写 `logs\bootstrap.log` 后退出）。
 - **主页首启向导装 Harness**：缺 Harness 时主页提示条出现「安装 Harness（必需）」按钮，点一下走维护页同一个更新接口（异步 + 进度），装完自动刷新。预检里那句指向不存在的 `setup.bat` 的提示改成指向这个按钮。

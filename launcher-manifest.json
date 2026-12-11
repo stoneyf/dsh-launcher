@@ -1,5 +1,5 @@
 {
-    "version":  "5.4.38",
-    "notes":  "首次启动自动装齐（新机器可用性）：\n- dsh-launcher.exe 缺 runtime\\node 时自动下载便携 Node（npmmirror 优先、nodejs.org 兜底），全部落在启动器目录内；新增 --bootstrap-only 诊断参数\n- 主页首启向导新增「安装 Harness（必需）」一键安装（复用维护页更新接口，异步+进度）\n- 预检提示不再指向不存在的 setup.bat\n- 修 Strata 引擎状态误报（bench.mjs 统一从 core.mjs 取路径）+ 测试去硬编码\n- README 新增「从零安装（新机器）」章节\n实测：干净 clone → 7 秒装好 Node → 56 秒装好 Harness → dsh 启动成功（profile 自动初始化）。selftest 241/0。",
-    "url":  "https://github.com/stoneyf/dsh-launcher/releases/download/v5.4.38/launcher-v5.4.38.zip"
+    "version":  "5.4.39",
+    "notes":  "Strata 用户数据搬离 C 盘 + 读图修复：\n- 启动引擎时给 strata 子进程覆盖 LOCALAPPDATA 到 vendor\\strata\\data\\localappdata，C 盘 AppData\\Local\\Strata 不再被写（旧数据已迁移并清理）；只影响 strata 子进程，不动 dsh/插件缓存\n- 修 strata launch 重写运行配置时剥掉 --vision 的问题：自定义构建（-custom-）认不出构建名时改问引擎自报能力（--features 的 vision=1），读图恢复\n- 实测：C 盘目录已删，引擎带 --vision 启动，发图 HTTP 200；selftest 241/0",
+    "url":  "https://github.com/stoneyf/dsh-launcher/releases/download/v5.4.39/launcher-v5.4.39.zip"
 }
