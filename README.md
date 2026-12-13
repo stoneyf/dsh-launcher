@@ -1,4 +1,8 @@
 
+## 5.4.44（2026-12-13）
+- 新：Strata 补丁表新增 4 处「让 .strata（q4-lite）能读图」的幂等补丁（vision_ready 自定义构建回退 / --info 缺 images 字段不判死 / --vision 直通 / q4-lite 保留 --vision FILE）；Strata 更新后启动时自动重打。
+- 修：is-strata-build-custom 在 0.1.79 上锚点失配，改为兼容判断（不再每启动报 failed）。
+
 ## 5.4.43（2026-12-13）
 - 修：**整机重启也只在显式要求时续跑**（/api/launcher/restart 与启动兜底都收紧）——agent 自己重启（带 sessionId/resumeText）自动接活，用户在界面点重启不再多发「继续」。
 

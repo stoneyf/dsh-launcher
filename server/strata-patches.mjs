@@ -51,7 +51,8 @@ const PATCHES = [
   {
     id: 'is-strata-build-custom',
     file: join('serve', 'qwen4_kind.py'),
-    test: (s) => s.includes('strata-q4-lite" in ref') || s.includes('"strata-q4-lite" in ref'),
+    // 0.1.79 起 is_strata_build 改写成 BUILDS 白名单判断，本地不再需要这一处（保留条目只为兼容旧版本）
+    test: (s) => s.includes('if build not in qwen4_family.BUILDS:') || s.includes('strata-q4-lite" in ref'),
     apply: (s) => {
       const anchor = 'return qwen4_family.uses_standalone_host(build, cfg.get("backend")) if build in qwen4_family.BUILDS else False'
       if (!s.includes(anchor)) return null
@@ -91,6 +92,58 @@ const PATCHES = [
         '        _vision_ok = qwen4_family.vision_ready(q4_build, cfg.get("backend")) if q4_build is not None else qwen4_family.strata_vision_ready()',
         '        if isinstance(cfg.get("args"), list) and (s.vision in ("off", "no") or not _vision_ok):',
       ].join('\n'))
+    },
+  },
+  // ---- 2026-12-13：让 .strata（q4-lite）真的能读图（0.1.79 引擎已支持，控制层拦着）----
+  {
+    id: 'vision-ready-custom',
+    file: join('strata_control', 'qwen4_family.py'),
+    test: (s) => s.includes('custom .strata builds fall back to the engine check'),
+    apply: (s) => {
+      const old = '    return True if build in GGUF_BUILDS else strata_vision_ready() if build in BUILDS else False'
+      if (!s.includes(old)) return null
+      return s.replace(old, '    return True if build in GGUF_BUILDS else strata_vision_ready()   # custom .strata builds fall back to the engine check')
+    },
+  },
+  {
+    id: 'probe-images-missing',
+    file: join('serve', 'qwen4_kind.py'),
+    test: (s) => s.includes('"images" in info and str(info.get("images")) != "1"'),
+    apply: (s) => {
+      const old = '(info is not None and info.get("images") != "1")'
+      if (!s.includes(old)) return null
+      return s.replace(old, '(info is not None and "images" in info and str(info.get("images")) != "1")   # a probe that prints no images key says nothing')
+    },
+  },
+  {
+    id: 'vision-pass-through',
+    file: join('serve', 'qwen4_kind.py'),
+    test: (s) => s.includes('if a == "--vision":'),
+    apply: (s) => {
+      const old = '    while i < len(args):\n        a = args[i]\n        if a in known:'
+      if (!s.includes(old)) return null
+      return s.replace(old, [
+        '    while i < len(args):',
+        '        a = args[i]',
+        '        if a == "--vision":     # the 0.1.79 engine reads pictures; this filter used to drop the flag',
+        '            out.append(a)',
+        '            if i + 1 < len(args) and not str(args[i + 1]).startswith("--"):',
+        '                out.append(args[i + 1])',
+        '                i += 1',
+        '            i += 1',
+        '            continue',
+        '        if a in known:',
+      ].join('\n'))
+    },
+  },
+  {
+    id: 'vision-file-for-q4lite',
+    file: join('serve', 'qwen4_kind.py'),
+    test: (s) => s.includes('(not is_strata_q4_exe(exe)) and (main_conv'),
+    apply: (s) => {
+      const old = '    on_strata = main_conv or not qwen4_family.uses_standalone_host('
+      if (!s.includes(old)) return null
+      return s.replace(old, '    on_strata = (not is_strata_q4_exe(exe)) and (main_conv or not qwen4_family.uses_standalone_host(')
     },
   },
 ]

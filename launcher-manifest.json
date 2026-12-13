@@ -1,5 +1,5 @@
 {
-    "version":  "5.4.43",
-    "notes":  "5.4.43: 只重启 Harness 时按请求体显式续跑（agent 自己重启能自动接活，界面普通重启不再多发「继续」）；整机重启同样收紧；dsh-tasks 0.3.11 模型小标签改读会话日志 model/selection，修「重启后把云端显示成本地」。",
-    "url":  "https://github.com/stoneyf/dsh-launcher/releases/download/v5.4.43/launcher-v5.4.43.zip"
+    "version":  "5.4.44",
+    "notes":  "5.4.44: Strata 补丁表新增 4 处视觉补丁（让 .strata/q4-lite 在 0.1.79 上能读图，更新后自动重打）；修 is-strata-build-custom 在 0.1.79 的锚点失配。",
+    "url":  "https://github.com/stoneyf/dsh-launcher/releases/download/v5.4.44/launcher-v5.4.44.zip"
 }
