@@ -323,11 +323,31 @@ route('POST', /^\/api\/services\/(llm|dsh)\/stop$/, async (req, res, m) => {
 // V3：重启编排 —— 立即 202 返回，进度走 /api/services/events 与 /api/status。
 // 关键：调用方可能是正在被重启的 dsh 会话内的 agent，其进程树会在
 // stopping 阶段被一起杀掉，所以不能等响应体。
-route('POST', /^\/api\/services\/(llm|dsh)\/restart$/, (req, res, m) => {
+route('POST', /^\/api\/services\/(llm|dsh)\/restart$/, async (req, res, m) => {
   const svc = m[1]
   if (services.restartInProgress(svc)) return sendError(res, 409, `${svc === 'dsh' ? 'Harness' : '本地大模型'} 正在重启中，请稍候。`)
-  sendJson(res, 202, { started: true, service: svc })
+  // 6.2.1（2026-12-13）：**只有「对话进行中」的重启才发「继续」**。
+  //   原来只有整机 /api/launcher/restart 会写续跑意图（listen 回调里 consumeResumeIntent），
+  //   单重启 dsh 直接 restartDsh() 就结束了 —— 用户看到的「继续没发」就是这个。
+  //   用户明确要求（2026-12-13 原话「只有对话过程重启才发继续，正常重启别发」）：
+  //   启动器界面上的普通重启**不发**；只有请求体显式带 resume/sessionId/resumeText 时才续跑。
+  let intent = null
+  try {
+    const body = await readBody(req)
+    const wantsResume = body !== null && typeof body === 'object'
+      && (body.resume === true
+        || (typeof body.resumeText === 'string' && body.resumeText.trim() !== '')
+        || (typeof body.sessionId === 'string' && body.sessionId.trim() !== ''))
+    if (wantsResume) intent = buildResumeIntent(body)
+    if (intent) writeFileSync(RESUME_STATE_FILE, JSON.stringify(intent, null, 2), 'utf8')
+  } catch (error) { console.warn('[launcher] 写入重启续跑意图失败:', error.message) }
+  sendJson(res, 202, { started: true, service: svc, resume: intent?.sessionId ?? null })
   void (svc === 'dsh' ? services.restartDsh() : services.restartLlm())
+    .then(async () => {
+      if (svc !== 'dsh') return
+      // restarted 传 false：**没写意图就不兜底发「继续」**（否则正常重启也会发一条）
+      try { await consumeResumeIntent(false) } catch (error) { console.warn('[launcher] 续跑失败:', error.message) }
+    })
     .catch(error => console.error(`[launcher] ${svc} 重启失败:`, error?.stack ?? error))
 })
 
@@ -617,7 +637,15 @@ route('POST', /^\/api\/launcher\/restart$/, async (req, res) => {
   let intent = null
   try {
     const body = await readBody(req)
-    intent = buildResumeIntent(body)
+    // 6.2.2（2026-12-13）：**只有显式要求续跑才发「继续」**——与单重启 dsh 同一规则。
+    //   用户原话「正常重启别发继续，只有对话过程中的重启才发」；
+    //   加上这条，agent 自己重启（带 sessionId/resumeText）能自动接活，
+    //   用户在界面点重启（不带参数）不会多出一条消息。
+    const wantsResume = body !== null && typeof body === 'object'
+      && (body.resume === true
+        || (typeof body.resumeText === 'string' && body.resumeText.trim() !== '')
+        || (typeof body.sessionId === 'string' && body.sessionId.trim() !== ''))
+    if (wantsResume) intent = buildResumeIntent(body)
     if (intent) writeFileSync(RESUME_STATE_FILE, JSON.stringify(intent, null, 2), 'utf8')
   } catch (error) { console.warn('[launcher] 写入重启续跑意图失败:', error.message) }
   const r = launcherUpdate.requestRelaunch()
@@ -928,7 +956,7 @@ export function startServer({ port = 0, onRelaunch = null } = {}) {
       setTimeout(async () => {
         const restored = await consumeServiceState()
         // 重启续跑（4.1.5）：重启路径（上实例有运行中的服务）时，等 dsh 就绪后自动向目标会话发「继续」
-        void consumeResumeIntent(restored)
+        void consumeResumeIntent(false) // 6.2.2：没显式意图就不兜底发「继续」（正常重启不该多发消息）
         // 静默模式 = 开机/静默拉起：干净开机（无状态文件）时，按「开机自动启动服务」选项启动服务
         if (!restored && process.argv.includes('--silent')) void ensureAutoStartServices()
         // D（4.5）：Auto 兜底看门狗——本地模型挂掉 >30s 时自动切会话到云端

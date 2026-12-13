@@ -250,10 +250,16 @@ step('⑧b resume intent')
   const now = Date.now()
   utimesSync(oldF, new Date(now - 100000), new Date(now - 100000))
   utimesSync(newF, new Date(now), new Date(now))
-  const r2 = await api('POST', '/api/launcher/restart', {})
-  const intent2 = JSON.parse(readFileSync(rf, 'utf8'))
-  ok(intent2.sessionId === 'session-new', '无 sessionId → 选最近更新的会话')
+  // 6.2.2：不带参数的重启**不再**写意图（用户要求「正常重启别发继续」）
   rmSync(rf, { force: true })
+  const r2 = await api('POST', '/api/launcher/restart', {})
+  ok(!existsSync(rf), '不带参数的重启不写续跑意图（正常重启不发「继续」）')
+  // 显式带 resumeText 时才兜底选最近更新的会话
+  const r3 = await api('POST', '/api/launcher/restart', { resumeText: '继续' })
+  const intent2 = JSON.parse(readFileSync(rf, 'utf8'))
+  ok(intent2.sessionId === 'session-new', '显式 resumeText 且无 sessionId → 选最近更新的会话')
+  rmSync(rf, { force: true })
+  void r3
 }
 
 // ---------- 9. 收尾 + 服务状态自动恢复（第二实例） ----------
@@ -329,6 +335,9 @@ step('⑨b resume default (no intent file)')
   // 不写续跑意图文件（模拟旧版本实例没写文件的首次重启场景），⑧b 已建 prof/session-old + prof/session-new（new 更新）
   const stateFile2 = join(FIXTURE, 'data', 'launcher-services.json')
   writeFileSync(stateFile2, JSON.stringify({ dsh: true, llm: false }))
+  // 记录 spawn 前的日志行数（本块只关心「这个实例启动后有没有新增 session/prompt」）
+  const rpcLog2 = join(FIXTURE, 'rpc-calls.log')
+  const beforeLines = existsSync(rpcLog2) ? readFileSync(rpcLog2, 'utf8').split('\n').filter(Boolean).length : 0
   const childLog2 = join(here, 'selftest.child2.log')
   const child2 = spawn(process.execPath, [join(here, '..', 'server', 'main.mjs'), '--port=7998'], {
     cwd: FIXTURE, env: { ...process.env, DSH_LAUNCHER_ROOT: FIXTURE }, windowsHide: true,
@@ -348,18 +357,16 @@ step('⑨b resume default (no intent file)')
     return st?.services?.dsh?.running ? st.services.dsh : null
   }, 30000)
   ok(restored2 !== null, '第二实例 B 自动恢复 dsh（状态文件被消费）')
-  const rpcLog2 = join(FIXTURE, 'rpc-calls.log')
-  const hit2 = await waitFor(async () => {
-    if (!existsSync(rpcLog2)) return null
-    const lines = readFileSync(rpcLog2, 'utf8').split('\n').filter(Boolean)
-    return lines.map(l => { try { return JSON.parse(l) } catch { return null } })
-      .find(x => x?.endpoint === 'session/prompt' && x?.msg?.payload?.args?.request?.sessionId === 'session-new') ?? null
-  }, 30000)
-  ok(hit2 !== null, '无意图文件 → 缺省续跑最近更新的会话（session/prompt → session-new）')
-  if (hit2) ok(hit2.msg.payload.args.request.content?.[0]?.text === '继续', '缺省续跑文案「继续」')
+  // 6.2.2：没意图文件就不发「继续」（用户要求「正常重启别发」）。
+  //   只比较「本实例启动之后」新增的 session/prompt 行，避免被前面步骤的记录干扰。
+  await sleep(5000)
+  const allLines = existsSync(rpcLog2) ? readFileSync(rpcLog2, 'utf8').split('\n').filter(Boolean) : []
+  const added = allLines.slice(beforeLines).map(l => { try { return JSON.parse(l) } catch { return null } })
+    .filter(x => x?.endpoint === 'session/prompt')
+  ok(added.length === 0, '无意图文件 → 不发「继续」（正常重启不制造多余消息）')
   spawnSync('taskkill', ['/PID', String(child2.pid), '/T', '/F'], { windowsHide: true })
   await sleep(300)
-  if (!restored2 || !hit2) {
+  if (!restored2) {
     try { appendFileSync(childLog2, child2Buf) } catch { /* 忽略 */ }
   }
 }

@@ -12,7 +12,7 @@ import { spawnSync } from 'node:child_process'
 import { createRequire } from 'node:module'
 import net from 'node:net'
 
-export const LAUNCHER_VERSION = '5.4.40'
+export const LAUNCHER_VERSION = '5.4.43'
 
 const serverDir = dirname(fileURLToPath(import.meta.url))
 /** 根目录：默认取 server 上一级；DSH_LAUNCHER_ROOT 可覆盖（与传给 dsh 进程的同名变量一致，便于测试与外部发现）。 */
@@ -157,6 +157,17 @@ export function strataModelId() {
   const list = strataModelList().filter(m => m.state === 'present')
   if (!list.length) return null
   return list.find(m => m.id === want) ?? list[0]
+}
+
+/** strata 模型 id → **引擎实际自报的 id**（`/v1/models` 里那个）。
+ *  自定义构建的 `models list` id 是 `swift-custom-<label>`，而引擎启动时按
+ *  「家族-自定义名」报成 `swift-qwen3.8-flash-next-custom-<label>`（运行配置的 model_name）。
+ *  dsh / dsh-tasks 都按**自报 id** 去匹配，写错就 404 或 Auto 组为空（2026-12-13 实测：
+ *  下拉里选新模型会 404、Auto 条目消失）。所以对外一律用这个 alias。 */
+export function strataEngineAlias(id) {
+  const cfg = strataRunConfig(id)
+  const name = String(cfg?.model_name ?? '').trim()
+  return name || String(id)
 }
 
 /** 把本地模型的 compaction 预算写进 **dsh-base 的 cordis.patch.yml**（5.4.29）。
@@ -1143,14 +1154,40 @@ export function syncSettings() {
     // 上下文优先用**该模型上次真正启动时的值**（lastLlmRun）：Strata 在跑的时候 resolveCtx()
     // 会因为显存已被占满而算出一个很小的窗口，声明它就等于把上下文压扁。
     const rec = lastLlmRun()
-    const strataCtx = rec?.engine === 'strata' && rec.alias === sm.id && Number(rec.ctx) > 0
-      ? Number(rec.ctx)
-      : ctx
+    // 6.x（2026-12-13 修）：声明的上下文**优先问正在服务的引擎**（/v1/models 的 context_length）。
+    // 实测踩到：llm-run 记录里是 1048576（换 cap 之前），实际引擎只开 131072 → dsh 会以为有 1M，
+    // 长会话直接被引擎拒。引擎在跑就以它为准，并且永远不超过 LLM_CTX_CAP。
+    const ctxCap = Number(cfg.LLM_CTX_CAP) || 0
+    const liveCtx = (() => {
+      try {
+        const r = spawnSync(nodeExe(), ['-e', `fetch('http://${cfg.LLM_HOST}:${llmPort}/v1/models').then(r=>r.json()).then(j=>{const m=(j.data||[])[0]||{};process.stdout.write(String(m.context_length||m.max_context_length||0))}).catch(()=>process.stdout.write('0'))`], { encoding: 'utf8', timeout: 4000, windowsHide: true })
+        const v = Number(String(r.stdout ?? '').trim())
+        return v > 0 ? v : 0
+      } catch { return 0 }
+    })()
+    const recorded = rec?.engine === 'strata' && rec.alias === sm.id && Number(rec.ctx) > 0 ? Number(rec.ctx) : 0
+    let strataCtx = liveCtx || recorded || ctx
+    if (ctxCap > 0) strataCtx = Math.min(strataCtx, ctxCap)
     // 5.4.36：modlens 开着 autoRead 时一律声明 image——图片经 dsh 准入后由 modlens
     //   在 agent/pre-step 钩子里读成文字证据再交给模型，引擎看不了图也无妨（用户 2026-12-10
     //   「没法发送」：.strata 构建不声明 image → dsh 把图直接替换成占位文字 → modlens 读不到）。
     //   只有 modlens 关掉时才按模型类型决定（保持 5.4.25 的保守行为）。
     const declareImage = modlensAutoRead() || strataModelReadsPictures(sm.id)
+    // 6.x（2026-12-13 修）：**列出全部 present 的 Strata 模型**，不再只列 STRATA_MODEL 那一个。
+    // 用户报「对话下拉菜单怎么没有这个模型」：换 STRATA_MODEL 后 syncSettings 只写一条，
+    // 旧模型（qwen4-35b-a3b-…）从下拉里消失 —— 用户对「原有的东西少了一样」极敏感，
+    // 换引擎/换模型不该把别的模型从列表里抹掉。当前在跑的那个排最前。
+    const strataIds = strataModelList().filter(m => m.state === 'present').map(m => m.id)
+    const orderedIds = [sm.id, ...strataIds.filter(id => id !== sm.id)]
+    const aliasOf = (id) => strataEngineAlias(id)
+    const currentAlias = aliasOf(sm.id)
+    const strataModels = orderedIds.map((id) => ({
+      id: aliasOf(id),
+      contextWindow: strataCtx,
+      maxTokens: localMaxTokens(strataCtx),
+      ...(modlensAutoRead() || strataModelReadsPictures(id) ? { input: ['text', 'image'] } : {}),
+      ...(id === sm.id ? {} : { name: `${aliasOf(id)}（未加载，会热切换）` }),
+    }))
     localStrata = {
       displayName: 'Strata',
       api: 'openai-completions',
@@ -1163,8 +1200,7 @@ export function syncSettings() {
       // 5.4.29：`maxTokens` 不能再取满额（32768）——64K 窗口下它 + compaction 的 headroom 会超过窗口，
       //   切换模型时压缩直接失败（`reserves 32768 completion tokens and 65536 headroom tokens … leaving
       //   no pressure budget`）。这里取窗口的 1/8（64K → 8192），给压缩留出空间。
-      ...(declareImage ? { models: [{ id: sm.id, contextWindow: strataCtx, maxTokens: localMaxTokens(strataCtx), input: ['text', 'image'] }] }
-        : { models: [{ id: sm.id, contextWindow: strataCtx, maxTokens: localMaxTokens(strataCtx) }] }),
+      models: declareImage ? strataModels.map(m => ({ ...m, input: ['text', 'image'] })) : strataModels,
     }
   }
   // 5.4.16：给「没在跑的那个引擎」的模型名加标记（用户 2026-12-09「没跑引擎对应的模型直接灰色」）。
@@ -1247,18 +1283,26 @@ export function syncSettings() {
     // configured model qwen4-…」，Auto 整组加载失败（用户看到「Auto 又没了」）。
     // 应该取 llama 实际有的模型：llamaModels[0]（router 模式 = models\ 里的 gguf）
     // 或当前运行模型 id，最后才退回池子第一条。
-    const wantName = routingStrata ? sm.id : (llamaModels.some(m => m.id === id) ? id : (llamaModels[0]?.id ?? (id || poolFirst || tLocal.name)))
+    const wantName = routingStrata ? strataEngineAlias(sm.id) : (llamaModels.some(m => m.id === id) ? id : (llamaModels[0]?.id ?? (id || poolFirst || tLocal.name)))
     // 5.4.28：**pool 也要跟着换**（用户 2026-12-09「无法切换本地模型」）。
     //   dsh-tasks 用 pool[].id 去匹配服务器 `/v1/models` 自报的 id；换了模型（如 .strata → GGUF）后
     //   池里还是旧 id（`Qwen4-35B-A3B-Uncensored-Q4_K_M`，已删）→ 匹配不上 → Auto 组没有本候选 → 切不过去。
     //   只在「池里一个当前引擎的模型都没有」时整体替换（保留池里第一条的 tasks 列表），
     //   用户自己维护的多模型池不动。
     let newPool = tLocal.pool
-    const serverIds = routingStrata ? [sm.id] : llamaModels.map(m => m.id)
+    // 6.x（2026-12-13 修）：Strata 的「可用 id」不能只算当前这一个——`/v1/models` 只报在跑的那个，
+    // 但同引擎的其他模型能热切换。只认当前 id 会把用户池子里的旧模型误判为失效并整体替换
+    // （实测：池子从 [qwen4, 27B] 被冲成 [新模型]）。改成「present 的全部 strata 模型」，
+    // 并且当前模型不在池里时**追加**而不是整体重写。
+    const strataPresentIds = routingStrata ? strataModelList().filter(m => m.state === 'present').map(m => m.id) : []
+    const serverIds = routingStrata ? [strataEngineAlias(sm.id), ...strataPresentIds.map(strataEngineAlias)] : llamaModels.map(m => m.id)
     const poolHasCurrent = Array.isArray(tLocal.pool) && tLocal.pool.some(p => serverIds.includes(String(p?.id ?? '')))
     if (routingStrata && !poolHasCurrent) {
       const tasks = Array.isArray(tLocal.pool?.[0]?.tasks) ? tLocal.pool[0].tasks : ['default', 'long', 'quality', 'safety']
-      newPool = [{ id: sm.id, tasks, ...(strataModelReadsPictures(sm.id) ? { vision: true } : {}) }]
+      newPool = [{ id: strataEngineAlias(sm.id), tasks, ...(strataModelReadsPictures(sm.id) ? { vision: true } : {}) }]
+    } else if (routingStrata && Array.isArray(tLocal.pool) && !tLocal.pool.some(p => String(p?.id ?? '') === strataEngineAlias(sm.id))) {
+      const tasks = Array.isArray(tLocal.pool[0]?.tasks) ? tLocal.pool[0].tasks : ['default', 'long', 'quality', 'safety']
+      newPool = [...tLocal.pool, { id: strataEngineAlias(sm.id), tasks, ...(strataModelReadsPictures(sm.id) ? { vision: true } : {}) }]
     }
     const poolChanged = JSON.stringify(newPool) !== JSON.stringify(tLocal.pool)
     if (tLocal.provider !== wantProvider || tLocal.name !== wantName || poolChanged) {

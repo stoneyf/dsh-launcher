@@ -1,3 +1,13 @@
+
+## 5.4.43（2026-12-13）
+- 修：**整机重启也只在显式要求时续跑**（/api/launcher/restart 与启动兜底都收紧）——agent 自己重启（带 sessionId/resumeText）自动接活，用户在界面点重启不再多发「继续」。
+
+## 5.4.42（2026-12-13）
+- 修：只重启 Harness 时**仅在请求显式带 resume/sessionId/resumeText 才发「继续」**——启动器界面的普通重启不再多发一条消息。
+
+## 5.4.41（2026-12-13）
+- 修：**只重启 Harness（dsh）时不发「继续」**——/api/services/dsh/restart 现在也写续跑意图，并在重启完成后向目标会话发送（与整机重启一致）。
+- 配合 dsh-tasks 0.3.11：模型小标签改读会话日志的 model/selection，修「重启后把云端显示成本地」。
 # DSH 启动器
 
 本地图形化启动器：一键管理 DeepSeek Harness（dsh）+ 本地大模型（llama.cpp）+ 下载任务，Electron 桌面窗口（可回退纯 Node 浏览器模式）。
