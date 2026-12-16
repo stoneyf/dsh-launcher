@@ -37,6 +37,7 @@ import * as launcherUpdate from './launcher-update.mjs'
 import * as sessions from './sessions.mjs'
 import { enablePlugins, runChecks } from './preflight.mjs'
 import * as resmon from './resmon.mjs'
+import { safeCleanup } from './cleanup.mjs'
 
 const TOKEN_FILE = join(DIRS.logs, 'launcher.token')
 const token = crypto.randomBytes(24).toString('hex')
@@ -351,6 +352,26 @@ route('POST', /^\/api\/services\/(llm|dsh)\/restart$/, async (req, res, m) => {
     .catch(error => console.error(`[launcher] ${svc} 重启失败:`, error?.stack ?? error))
 })
 
+// 2026-12-16：ComfyUI 启停不再碰本地模型（它空闲只占 ~1.8GB，能共存）；
+// 停本地模型/切回本地只跟工作流走（ComfyUI 的 dsh-gpu-lease 节点：提交前 acquire、跑完 release）。
+route('GET', /^\/api\/services\/comfy$/, async (req, res) => {
+  try { const { comfyStatus } = await import('./comfy.mjs'); sendJson(res, 200, await comfyStatus()) } catch (e) { sendError(res, 500, e.message) }
+})
+route('POST', /^\/api\/services\/comfy\/start$/, async (req, res) => {
+  try {
+    const { startComfyAsync } = await import('./comfy.mjs')
+    const r = startComfyAsync()
+    sendJson(res, 202, { ...r })
+  } catch (e) { sendError(res, 500, e.message) }
+})
+route('POST', /^\/api\/services\/comfy\/stop$/, async (req, res) => {
+  try {
+    const { stopComfyAsync } = await import('./comfy.mjs')
+    // 5.4.50：立即 202，后台关 ComfyUI + 拉起本地模型（加载要 1~2 分钟，不能卡住 HTTP）
+    const r = stopComfyAsync({ startLocal: () => services.startLlm(readConfig()) })
+    sendJson(res, 202, r)
+  } catch (e) { sendError(res, 500, e.message) }
+})
 route('GET', /^\/api\/services\/events$/, (req, res) => {
   const stream = sse(res)
   for (const evt of services.serviceEventHistory) stream.send('service', evt) // 回放历史，防漏早期阶段
@@ -557,6 +578,30 @@ route('POST', /^\/api\/harness\/open$/, (req, res) => {
   sendJson(res, 200, { url, opened: Boolean(url) })
 })
 
+// 5.4.48：自动调参——按当下真实余量给出「该用多大上下文」，并说明依据。
+//   查询：GET /api/autotune；记录一次实测：POST /api/autotune { model, ctx, tps }
+route('GET', /^\/api\/autotune$/, async (req, res) => {
+  try {
+    const { chooseCtx, readTuneState } = await import('./autotune.mjs')
+    const st = await services.llmStatus()
+    const cfg = readConfig()
+    const rm = resmon.getResMon()
+    const file = join(DIRS.data, 'autotune.json')
+    const tune = readTuneState(file)
+    const model = String(st?.model ?? '')
+    const hist = tune.models?.[model]?.history ?? []
+    const plan = chooseCtx({
+      modelMiB: 21000,
+      totalVramMiB: rm.vram.totalMiB ?? 0,
+      availableVramMiB: rm.vram.totalMiB ? rm.vram.totalMiB - rm.vram.usedMiB + (Number(cfg.LLM_STRATA_MODEL_MIB) || 21000) : 0,
+      freeRamMiB: rm.ram.availableMiB ?? 0,
+      cap: Number(cfg.LLM_CTX_CAP) || 1048576,
+      history: hist,
+      elasticKv: String(cfg.LLM_ENGINE || '').trim() === 'strata',
+    })
+    sendJson(res, 200, { ok: true, model, running: st?.running === true, currentCtx: st?.ctx ?? null, plan, history: hist, thresholds: { minCtx: 131072, minTps: 70, vramPct: 95 } })
+  } catch (e) { sendError(res, 500, e.message) }
+})
 route('GET', /^\/api\/versions$/, (req, res) => sendJson(res, 200, versions.versionSummary()))
 route('GET', /^\/api\/versions\/strata$/, async (req, res) => {
   try { sendJson(res, 200, await versions.strataVersionInfo()) } catch (error) { sendError(res, 502, error.message) }
@@ -972,6 +1017,23 @@ export function startServer({ port = 0, onRelaunch = null } = {}) {
           if (!loaded.length) return { ok: false, reason: '没有已加载的模型' }
           for (const m of loaded) await services.routerUnloadModel(m.id).catch(() => {})
           return { ok: true, unloaded: loaded.map(m => m.id) }
+        })
+        // 5.4.46：资源超线不只提示，自己处置——
+        //   显存/内存 critical → 停本地模型（dsh-tasks 会在需要时自动重载）；
+        //   硬盘低于警戒线 → 清旧日志/临时输出/Strata 更新分片（cleanup.mjs，只碰确定可删的）。
+        resmon.setRemedyImpl({
+          stopLocal: async () => {
+            const st = services.llmStatus()
+            if (st?.running !== true) return { ok: false, reason: "本地模型未运行" }
+            await services.stopLlm()
+            return { ok: true, stopped: true }
+          },
+          cleanDisk: async () => safeCleanup({
+            root: ROOT,
+            logsDir: DIRS.logs,
+            workspaceDir: join(ROOT, 'workspace'),
+            strataComponents: join(ROOT, "vendor", "strata", "data", "components"),
+          }),
         })
         // 5.1.5：MoE 自动卸专家层 —— auto 模式下显存持续 ≥95% 时按实测超线量补层并重启模型
         resmon.setEnforceImpl(async (vram) => {

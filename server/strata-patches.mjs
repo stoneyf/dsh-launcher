@@ -112,7 +112,8 @@ const PATCHES = [
     apply: (s) => {
       const old = '(info is not None and info.get("images") != "1")'
       if (!s.includes(old)) return null
-      return s.replace(old, '(info is not None and "images" in info and str(info.get("images")) != "1")   # a probe that prints no images key says nothing')
+      // 不要把注释插在行内：它会把行尾的 `):` 一起注释掉 → if 条件括号永远不闭合（0.1.80 事故）。
+      return s.replace(old, '(info is not None and "images" in info and str(info.get("images")) != "1")')
     },
   },
   {
@@ -143,10 +144,42 @@ const PATCHES = [
     apply: (s) => {
       const old = '    on_strata = main_conv or not qwen4_family.uses_standalone_host('
       if (!s.includes(old)) return null
-      return s.replace(old, '    on_strata = (not is_strata_q4_exe(exe)) and (main_conv or not qwen4_family.uses_standalone_host(')
+      const lines = s.split('\n')
+      for (let i = 0; i < lines.length; i++) {
+        if (!lines[i].includes(old)) continue
+        let line = lines[i].replace(old, '    on_strata = (not is_strata_q4_exe(exe)) and (main_conv or not qwen4_family.uses_standalone_host(')
+        // 新加的 `(main_conv ...` 必须有对应右括号：只补在行尾注释之前（注释里也可能有括号，不数）。
+        const commentAt = line.indexOf('  #')
+        const code = commentAt >= 0 ? line.slice(0, commentAt) : line
+        const comment = commentAt >= 0 ? line.slice(commentAt) : ''
+        const open = (code.match(/\(/g) || []).length
+        const close = (code.match(/\)/g) || []).length
+        if (open > close) line = code + ')'.repeat(open - close) + comment
+        lines[i] = line
+      }
+      return lines.join('\n')
     },
   },
+  // 2026-12-14（0.1.80 升级事故）：上面两处补丁各少补一个右括号——上游在行尾注释里塞进了 `**_route(renv)`、
+  // 又把 `!= "1")` 改成注释开头，括号配对被破坏 → `SyntaxError: invalid syntax` → 本地模型起不来。
+  // 这一条不独立做替换，而是接在另外两条之后**兜底修括号**：只改「注释之前」的代码段，注释原样保留。
+  {
+    id: 'on-strata-brackets',
+    file: join('serve', 'qwen4_kind.py'),
+    test: (s) => fixOnStrataBrackets(s) === null,
+    apply: (s) => fixOnStrataBrackets(s),
+  },
 ]
+
+/** 把 0.1.80 的两处括号错误修好；已修好（或锚点变了）返回 null。 */
+function fixOnStrataBrackets(s) {
+  const aOld = 'uses_standalone_host(build or qwen4_family.build_of_file(qwen4_family.model_arg(args)), be, **_route(renv))        # the program'
+  const aNew = 'uses_standalone_host(build or qwen4_family.build_of_file(qwen4_family.model_arg(args)), be, **_route(renv)))        # the program'
+  const bOld = '!= "1")   # a probe that prints no images key says nothing):'
+  const bNew = '!= "1")):'
+  if (!s.includes(aOld) || !s.includes(bOld)) return null
+  return s.replace(aOld, aNew).replace(bOld, bNew)
+}
 
 const done = new Set()
 

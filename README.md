@@ -1,4 +1,44 @@
 
+## 5.4.56（2026-12-16）
+- 改：ComfyUI 启停不再碰本地模型——用户澄清「ComfyUI 本身不占多少显存，工作流跑起来才占」：起 ComfyUI 直接起（不再先停本地模型），停 ComfyUI 只关进程；本地模型不再被 comfy-active.json 标记禁止拉起（?force=1 门槛去掉）。
+- 显存错峰改为只跟工作流走：工作流**提交前**由 ComfyUI 的 dsh-gpu-lease 节点调 acquire 停本地模型并切云端；工作流**结束**（队列空转 15s）release 先清 ComfyUI 显存缓存（unload_all_models + empty_cache + dsh-tasks POST /free）再拉起本地模型、还原会话选择。
+- dsh-tasks 同步：comfyActive/comfyActiveForPlugin 两处「ComfyUI 在跑就不许拉本地模型」的门改为只在 GPU 被租借（leaseActive）时跳过。自测 241/0。
+## 5.4.55（2026-12-14）
+- 修：Strata control 0.1.80 升级后，本地补丁把 `qwen4_kind.py` 的 if 条件括号改坏（行内注释吞掉行尾 `):`、少补一个右括号）→ 本地模型起不来（`SyntaxError`）。`strata-patches.mjs` 去掉行内注释、补齐右括号，并新增 `on-strata-brackets` 兜底修复；0.1.80 已修复，模型 `/health` 正常，自测 241/0。
+
+## 5.4.54（2026-12-14）
+- 修：ComfyUI 运行期间（`data\comfy-active.json` 存在）**启动器拒绝启动本地模型**（409，带提示），堵住插件/看门狗等各条路径把本地模型拉回来抢显存；确需强制启动加 `?force=1`。
+
+## 5.4.52（2026-12-13）
+- 修：5.4.51 改造时 `start` 路由残留了旧变量引用（`wasLocalRunning is not defined` → 500），已清掉。
+
+## 5.4.51（2026-12-13）
+- 优化：ComfyUI `start` 接口立即返回（原来路由里先探测本地模型健康，要 2~6 秒；现在探测也在后台），实测 202 响应从 6.6 秒降到毫秒级。
+
+## 5.4.50（2026-12-13）
+- 修：ComfyUI 启停接口改成**异步**（立即 202 + 后台执行 + `GET /api/services/comfy.op` 看进度）——原来 `stop` 要等本地模型加载完才返回（1~2 分钟），会卡住调用方。
+- op 阶段：`stopping-local` / `starting-comfy` / `stopping-comfy` / `starting-local` / `done` / `error`。
+
+## 5.4.49（2026-12-13）
+- 新：**ComfyUI 启停 API**（`server/comfy.mjs` + `GET/POST /api/services/comfy[/start|/stop]`）——起 ComfyUI 前先停本地模型腾显存，关 ComfyUI 后自动把本地模型拉回来（两者 32GB 卡上不能共存）。配置项：`COMFYUI_DIR`（默认 D:\ComfyUI）、`COMFYUI_PORT`（默认 8188）。
+- 依据：用户要求「comfyui 还是沿用之前的 Auto 逻辑，跑 comfyui 自动切云端，跑完卸载模型缓存再切回本地」；本次用真实 ComfyUI 跑通（SDXL 512×512 4 步 28 秒出图，显存 88%→6%→8%→88%）。
+
+## 5.4.48（2026-12-13）
+- 新：**自动调参**（`server/autotune.mjs` + `GET /api/autotune`）——按当下真实余量决定上下文，不再等人报参数。规则：上下文 **≥128K**（用户规矩）、速度 **≥70 t/s**（历史里低于它的档位不再选）、显存 **≤95%**。Strata 的 KV 是弹性映射（不预占显存），所以上下文直接给满 1M；GGUF/llama.cpp 侧按「可用显存能装多少 KV」自动取 128K/256K/512K/1M，别的程序占显存时自动降档而不是硬撑。
+- 说明：真正的"随硬件变化自动调整"靠三件事配合——余量不足时降档/卸载、空闲时卸载、resident 配置自动改 mmap（5.4.47）。
+
+## 5.4.47（2026-12-13）
+- 新：**resident 模式守卫**（`server/ram-guard.mjs`）——本机内存 32GB，而 Strata 的 `--resident-experts` 会 VirtualLock 锁死 17.8GB 专家、把系统可用内存压到 1GB 以下（今天长时间 100% 的元凶）。启动 Strata 前自动检测该模型的运行配置：内存 < 40GB 就把 `--resident-experts`/`--resident-budget-gib` 换成 `--mmap-experts`（页缓存可回收），并在日志写明改了什么；配置有备份 `.bak-resident-guard`。
+- 实测：构造一个带 resident 的临时配置 → 守卫把它改成 `--mmap-experts` 并输出原因。
+
+## 5.4.46（2026-12-13）
+- 新：资源超线**自动处置**（不再只是弹横幅）——显存/内存 critical 自动停本地模型（dsh-tasks 需要时会自动重载）；硬盘低于警戒线自动清理旧日志、临时输出、Strata 更新分片（新增 `server/cleanup.mjs`，只碰可再生的日志类文件），清理量写进 `resmon.lastAction` 并在横幅提示。
+- 阈值支持环境变量覆盖：`RESMON_VRAM_WARN_PCT`、`RESMON_DISK_WARN_GB`、`RESMON_DISK_CRIT_GB`（方便测试/调参）。
+- 实测：把硬盘阈值临时调到 200GB → 触发清理，删 58 个旧文件、释放 5.1MB，消息里带上「已自动清理 5.1MB」。
+
+## 5.4.45（2026-12-13）
+- 新：资源监控加**硬盘**——剩余空间 < 30GB 警告、< 10GB 严重（用户要求：显存/内存警戒 95%、硬盘警戒 30GB，超过这些指标整机明显变慢）。启动器横幅会显示各盘可用空间，D 盘与系统盘都监控。
+
 ## 5.4.44（2026-12-13）
 - 新：Strata 补丁表新增 4 处「让 .strata（q4-lite）能读图」的幂等补丁（vision_ready 自定义构建回退 / --info 缺 images 字段不判死 / --vision 直通 / q4-lite 保留 --vision FILE）；Strata 更新后启动时自动重打。
 - 修：is-strata-build-custom 在 0.1.79 上锚点失配，改为兼容判断（不再每启动报 failed）。

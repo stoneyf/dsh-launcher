@@ -292,6 +292,13 @@ export async function startLlm() {
     args.push('-m', model, '--alias', modelId())
   }
   // 上下文只算一次：既用于 -c，也写进 logs\llm-run.json（供 syncSettings 向 Harness 声明）。
+  // 5.4.47：resident 模式守卫——内存 < 40GB 时把 --resident-experts 自动改成 --mmap-experts
+  //   （今天内存 100% 的元凶就是它 VirtualLock 锁死 17.8GB）
+  try {
+    const { guardResidentExperts } = await import('./ram-guard.mjs')
+    const g = guardResidentExperts(model.id, { log: (m) => console.log(m) })
+    if (g.changed) console.log('[ram-guard] ' + g.reason)
+  } catch (e) { console.error('[ram-guard] ' + (e?.message ?? e)) }
   const ctx = resolveCtx()
   args.push(
     '--host', cfg.LLM_HOST,

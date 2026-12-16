@@ -170,6 +170,8 @@ function renderResMonBanner() {
   const detail = []
   if (v.available && v.usedMiB != null) detail.push(`显存 ${(v.usedMiB / 1024).toFixed(1)}/${(v.totalMiB / 1024).toFixed(1)}GB`)
   if (ram.availableMiB != null) detail.push(`可用内存 ${(ram.availableMiB / 1024).toFixed(1)}GB`)
+  const dk = r.disk ?? {}
+  if (Array.isArray(dk.drives) && dk.drives.length > 0) detail.push(dk.drives.map((d) => `${d.drive} 可用硬盘 ${d.freeGB}GB`).join(' · '))
   el.className = `resmon-banner ${r.level}`
   el.innerHTML = `<b>${r.level === 'critical' ? '⚠ 资源已满' : '⚠ 资源紧张'}</b>
     <span>${esc(r.message)}</span>
