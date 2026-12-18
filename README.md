@@ -1,4 +1,6 @@
-
+## 5.4.57（2026-12-19）
+- 修：模型「参数测试」（bench）里 Strata 的启动不再写死 `--ple q4`——改为跟随该模型当前在用的 PLE 表：先读运行配置 `args` + `user_args` 里最后一个 `--ple-gguf` 判 Q8/Q4，读不到再退回 `STRATA_PLE`；GGUF 构建（`ud-*` / `gsq-*` / 自定义 gguf）不传 `--ple`。Q4 表已删、换 Q8_0 后，旧逻辑会让 Strata 测试缺表失败。
+- selftest 241/0。
 ## 5.4.56（2026-12-16）
 - 改：ComfyUI 启停不再碰本地模型——用户澄清「ComfyUI 本身不占多少显存，工作流跑起来才占」：起 ComfyUI 直接起（不再先停本地模型），停 ComfyUI 只关进程；本地模型不再被 comfy-active.json 标记禁止拉起（?force=1 门槛去掉）。
 - 显存错峰改为只跟工作流走：工作流**提交前**由 ComfyUI 的 dsh-gpu-lease 节点调 acquire 停本地模型并切云端；工作流**结束**（队列空转 15s）release 先清 ComfyUI 显存缓存（unload_all_models + empty_cache + dsh-tasks POST /free）再拉起本地模型、还原会话选择。

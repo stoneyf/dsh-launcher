@@ -32,7 +32,7 @@ import { EventEmitter } from 'node:events'
 import {
   DIRS, readConfig, sleep, listGgufNames, probeModel, ctxForModel,
   killProcessTree, tcpPortBusy, isRouterMode, mtpFor, autoMoeLayers, portHolderPids,
-  resolveCtx, effectiveCpuMoe, mtpEnabled, getTotalVramMiB, kvQuantFactor, strataLaunchTarget,
+  resolveCtx, effectiveCpuMoe, mtpEnabled, getTotalVramMiB, kvQuantFactor, strataLaunchTarget, strataRunConfig,
   STRATA_CMD, STRATA_HOME, STRATA_DATA,
 } from './core.mjs'
 import * as services from './services.mjs'
@@ -260,6 +260,25 @@ function killStrataProcesses() {
   } catch { /* 清不掉就走端口兜底 */ }
 }
 
+/** 5.4.57：bench 的 Strata 启动不再写死 `--ple q4`（Q4 表 2026-12-18 已删，写死会让 Strata
+ *  测试直接缺表失败）。跟随「当前 PLE」：先读该模型运行配置里实际生效的 PLE 表——args 之后
+ *  叠 user_args（人的手工选项），取最后一个 --ple-gguf 的文件名判 Q8/Q4；读不到再退回
+ *  launcher.env 的 STRATA_PLE（默认 q4）。 */
+function strataPleKindOf(modelName) {
+  if (String(modelName).startsWith('strata:')) {
+    const cfg = strataRunConfig(String(modelName).slice('strata:'.length))
+    const all = [...(Array.isArray(cfg?.args) ? cfg.args : []), ...(Array.isArray(cfg?.user_args) ? cfg.user_args : [])]
+    for (let i = all.length - 2; i >= 0; i -= 1) {
+      if (all[i] === '--ple-gguf') {
+        const f = String(all[i + 1] ?? '').toLowerCase()
+        if (f.includes('q8')) return 'q8'
+        if (f.includes('q4')) return 'q4'
+      }
+    }
+  }
+  return String(readConfig().STRATA_PLE ?? '').trim().toLowerCase() === 'q8' ? 'q8' : 'q4'
+}
+
 /** Strata 启动参数（纯函数，便于自测）。
  *  与 llama.cpp 的差异：没有 load-mode / cpuMoe（专家排布是 Strata 自己的事），
  *  KV 用 --kv int8|q4_0|k8v4|fp16，MTP 用 --mtp on|off/auto。
@@ -295,9 +314,12 @@ export function buildStrataArgs(size, params, family, port, custom) {
   // 「A model is already running: compact-128k is serving on port 8099 … Add --restart」。
   // 不加 --restart，上一组没停干净就直接把下一组挡掉——这就是反复「2 组只成 1 组」的根因。
   args.push('--restart')
-  // 【5.1.8 修·2026-12-08 实测】固定 --ple q4：PLE 表按「内存够不够」自动选 Q4(11.5G)/Q8(21.7G)，
-  // 本地模型一停内存变宽裕就会选 Q8 → 每次测速先下 21.7GB，启动必然超时。测速要的是同一份权重。
-  args.push('--ple', String(params.ple ?? 'q4'))
+  // 5.4.57：PLE 档不再写死 q4，用调用方给的（start() 按模型当前在用的表算）或 STRATA_PLE。
+  // GGUF 构建（ud-/gsq- 或自定义 gguf）的 PLE 在分片里，不能传 --ple（传了会去下 20GB 表）。
+  const isGgufBuild = /^(ud-|gsq-)/i.test(String(size ?? '')) ||
+    (custom && /\.gguf$/i.test(String(custom.modelPath ?? '')))
+  const pleFallback = String(readConfig().STRATA_PLE ?? '').trim().toLowerCase() === 'q8' ? 'q8' : 'q4'
+  if (!isGgufBuild) args.push('--ple', String(params.ple ?? pleFallback))
   args.push('--no-tui', '--yes', '--vision', 'off')
   for (const a of String(params.extraArgs ?? '').split(/\s+/).filter(Boolean)) args.push(a)
   return args
@@ -338,7 +360,8 @@ engines.push({
       size = strataSizeFromFile(modelName)
       if (!size) throw new Error(`认不出 Strata 的模型尺寸名：${modelName}`)
     }
-    const args = buildStrataArgs(size, params, family, P, custom)
+    // 5.4.57：Strata 模型跟随它当前在用的 PLE（运行配置里的 user_args/args 优先，其次 STRATA_PLE）。
+    const args = buildStrataArgs(size, { ...params, ple: params.ple ?? strataPleKindOf(modelName) }, family, P, custom)
     const t0 = Date.now()
     // 只清理**本组端口**的占用者（不再全局杀 Strata 进程：会波及用户自己跑的实例）
     for (const holder of portHolderPids(P)) await killProcessTree(holder).catch(() => {})

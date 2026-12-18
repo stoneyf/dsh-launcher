@@ -1,5 +1,5 @@
 {
-    "version": "5.4.56",
-    "notes": "5.4.56：ComfyUI 与本地模型显存策略改为「只跟工作流走」——\n\n- 起/停 ComfyUI 不再碰本地模型（ComfyUI 空闲仅 ~1.8GB，可共存）；删除 comfy-active.json 标记与 llm/start 的 409 门禁\n- 工作流提交前由 ComfyUI dsh-gpu-lease 节点 acquire 停本地模型并切云端；队列空转 15s 后 release 清 ComfyUI 显存缓存再拉起本地模型、还原会话选择\n- dsh-tasks 两处「ComfyUI 在跑就不许拉本地模型」的门改为只在 GPU 被租借时跳过\n- 自测 241/0；真实工作流全链路实测通过（SDXL 出图 → 自动归还 → 本地拉起）\n\n另含 5.4.45~5.4.55 已上线的改动（硬盘监控、自动调参、resident 守卫、资源超线自动处置、Strata 补丁表刷新、ComfyUI 异步启停等）。",
-    "url": "https://github.com/stoneyf/dsh-launcher/releases/download/v5.4.56/launcher-v5.4.56.zip"
+    "version":  "5.4.57",
+    "notes":  "v5.4.57：修模型参数测试（bench）——Strata 启动不再写死 --ple q4（Q4 表已删、换用 Q8_0 后旧逻辑会缺表），改为跟随该模型当前在用的 PLE 表（运行配置 args + user_args 里最后一个 --ple-gguf，读不到退回 STRATA_PLE）；GGUF 构建（ud-*/gsq-*/自定义 gguf）不再传 --ple。参数测试已实测：--ple q8，ctx 128K / KV int8 / MTP 开 → 解码 199 t/s、预填充 3616 t/s、显存 28647 MiB（87.9%）。自测 241/0。",
+    "url":  "https://github.com/stoneyf/dsh-launcher/releases/download/v5.4.57/launcher-v5.4.57.zip"
 }
