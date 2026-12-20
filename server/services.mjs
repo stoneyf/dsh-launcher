@@ -17,7 +17,10 @@ import {
   tcpPortBusy, freePortAfter, sleep, portHolderPids, waitPortFree, resolveCtx,
   isRouterMode, listGgufNames, writeLlmRun, clearLlmRun, runningLlmRun, buildLlmPreset,
   readProfileEntry,
-  llmEngine, strataInstalled, strataModelId, strataSplitId, strataLaunchTarget, STRATA_CMD, STRATA_HOME, STRATA_DATA, strataEnv } from './core.mjs'
+  llmEngine, strataInstalled, strataModelId, strataSplitId, strataLaunchTarget, STRATA_CMD, STRATA_HOME, STRATA_DATA, strataEnv,
+  lastLlmRun, TASKKILL,
+  basaltInstalled, basaltModelList, basaltModelId, basaltCtxFor, basaltKvFor, basaltVisionMode, basaltConfig,
+  BASALT_EXE, BASALT_HOME, BASALT_DATA, basaltEnv } from './core.mjs'
 import { runChecks, preflight, disablePlugins, quarantineBrokenSessions } from './preflight.mjs'
 
 const state = { llm: null, dsh: null }
@@ -141,23 +144,43 @@ export async function llmStatus() {
   // 服务在跑时，模型/上下文一律以**实际启动记录**为准（配置可能已改但没重启模型）。
   // 4.4 之前这里读的是配置 → 状态页会显示一个根本没在跑的模型（2026-10-03 实际发生）。
   const run = running ? runningLlmRun() : null
-  // 5.1.9：Strata 的 `launch --no-tui` 交接后会退出，pid 校验让 runningLlmRun() 返回 null；
-  // 这时模型名/上下文直接取配置里的 Strata 模型，别让状态页显示空。
-  const isStrata = llmEngine() === 'strata'
+  const engine = llmEngine()
+  const isStrata = engine === 'strata'
+  const isBasalt = engine === 'basalt'
   const strataM = isStrata ? strataModelId() : null
+  const basaltM = isBasalt ? basaltModelId() : null
+  // Basalt 多模型会按请求热切换：状态里的「当前模型/上下文」以服务端 /v1/models 真正 loaded 的那条为准。
+  let basaltLoaded = null
+  if (isBasalt && running && health) {
+    try {
+      const r = await fetch(`${llmBaseUrl()}/v1/models`, { signal: AbortSignal.timeout(1500) })
+      if (r.ok) {
+        const j = await r.json()
+        const rows = Array.isArray(j?.data) ? j.data : []
+        basaltLoaded = rows.find(m => {
+          const st = m?.status
+          const sv = st !== null && typeof st === 'object' ? st.value : st
+          return sv === 'loaded' || m?.loaded === true
+        }) ?? null
+      }
+    } catch { /* 取不到就回落启动记录 */ }
+  }
+  const basaltModel = basaltLoaded?.id ?? run?.alias ?? (basaltM?.id ?? null)
+  const basaltLiveCtx = Number(basaltLoaded?.context_length ?? basaltLoaded?.meta?.n_ctx) || 0
+  const runCtx = Number(run?.ctx) > 0 ? Number(run.ctx) : null
   return {
     running,
     pid: holder,
     host: cfg.LLM_HOST,
     port: Number(cfg.LLM_PORT),
-    engine: isStrata ? 'strata' : 'llamacpp',
-    model: run?.alias ?? (isStrata ? (strataM?.id ?? null) : modelId()),
-    modelFile: run?.modelPath ?? (isStrata ? null : modelPath()),
-    mmproj: isStrata ? null : mmprojFor(run?.modelPath ?? modelPath()),
+    engine,
+    model: isBasalt ? basaltModel : (run?.alias ?? (isStrata ? (strataM?.id ?? null) : modelId())),
+    modelFile: isBasalt ? (basaltM?.path ?? run?.modelPath ?? null) : (run?.modelPath ?? (isStrata ? null : modelPath())),
+    mmproj: isStrata || isBasalt ? null : mmprojFor(run?.modelPath ?? modelPath()),
     endpoint: `${llmBaseUrl()}/v1`,
     health,
-    router: isStrata ? false : (run?.router ?? isRouterMode()),
-    ctx: run?.ctx ?? (isStrata ? resolveCtx() : null),      // 实际生效的上下文（null = 不是启动器起的，未知）
+    router: isStrata || isBasalt ? false : (run?.router ?? isRouterMode()),
+    ctx: isBasalt ? (basaltLiveCtx || runCtx || resolveCtx()) : (run?.ctx ?? (isStrata ? resolveCtx() : null)),      // 实际生效的上下文（null = 不是启动器起的，未知）
     ctxPending: resolveCtx(),   // 按当前配置「将会」用的上下文（重启模型才生效）
   }
 }
@@ -248,6 +271,8 @@ export async function startLlm() {
   const cfg = readConfig()
   // 5.1.9：选了 Strata 就用 Strata 起本地模型（同一个 LLM_PORT、同一套 OpenAI /v1）。
   if (llmEngine() === 'strata') return startLlmStrata(cfg)
+  // 6.x：选了 Basalt 就用 Basalt 起本地模型（同一个 LLM_PORT、同一套 OpenAI /v1）。
+  if (llmEngine() === 'basalt') return startLlmBasalt(cfg)
   const exe = join(DIRS.llm, 'llama-server.exe')
   if (!existsSync(exe)) throw new Error(`llama-server.exe 不存在（${exe}）。请先运行 setup.bat。`)
   const model = modelPath()
@@ -508,6 +533,101 @@ async function startLlmStrata(cfg) {
   return llmStatus()
 }
 
+/** 6.x：等 Basalt 的指定模型真正 loaded。
+ *  不能只看 /v1/models 返回 200 —— Basalt 监听后立刻 200，模型还在后台加载/校验；
+ *  只有选中模型 status=loaded 才算就绪，failed 立即报错（附上服务端给的 reason）。 */
+async function waitBasaltReady(alias, proc, timeoutSec = 900) {
+  const deadline = Date.now() + timeoutSec * 1000
+  let last = ''
+  while (Date.now() < deadline) {
+    if (proc && proc.exitCode !== null) {
+      throw new Error(`Basalt 提前退出（exit ${proc.exitCode}）：` + logTail('llm.err.log', 20) + '\n' + logTail('llm.out.log', 10))
+    }
+    try {
+      const r = await fetch(`${llmBaseUrl()}/v1/models`, { signal: AbortSignal.timeout(2500) })
+      if (r.ok) {
+        const j = await r.json()
+        const rows = Array.isArray(j?.data) ? j.data : []
+        const row = rows.find(m => String(m?.id ?? '') === alias)
+        const st = row?.status !== null && typeof row?.status === 'object' ? row.status.value : row?.status
+        if (row) {
+          last = String(st ?? '')
+          if (st === 'loaded' || row.loaded === true) return
+          if (st === 'failed') {
+            throw new Error(`Basalt 模型 ${alias} 校验失败：` + (row?.error?.message ?? row?.error ?? row?.reason ?? logTail('llm.out.log', 10)))
+          }
+        }
+      }
+    } catch (e) {
+      if (/校验失败/.test(String(e?.message ?? ''))) throw e
+    }
+    await new Promise(resolve => setTimeout(resolve, POLL_MS))
+  }
+  throw new Error(`等待 Basalt 模型就绪超时（${timeoutSec}s，最后状态 ${last || '未知'}）：` + logTail('llm.out.log', 10))
+}
+
+/** 6.x：用 Basalt 起本地模型（Blackwell 专用引擎，.basalt 单文件模型；同一个 LLM_PORT + OpenAI /v1）。
+ *  - 配置 version 2 写到 logs\basalt-config.json：models\basalt 下全部模型（当前模型排第一 → 启动时加载它）；
+ *    server.max-loaded-models=1，请求另一个别名时 Basalt 自己换模型（dsh 下拉可列全部）。
+ *  - basalt.exe 是原生引导器 + Python 服务（.venv）；会拉起子进程，停止必须整棵进程树杀（见 killLlmTree）。
+ *  - 引擎日志/缓存默认写 ~/.cache/basalt：basaltEnv() 把 HOME/USERPROFILE 指到 vendor\basalt\data\home。 */
+async function startLlmBasalt(cfg) {
+  if (!basaltInstalled()) throw new Error('Basalt 未安装（找不到 vendor\\basalt\\app\\bin\\basalt.exe 或 .venv）。')
+  const model = basaltModelId()
+  if (!model) throw new Error('models\\basalt 里没有 .basalt 模型（Basalt 只吃专用 .basalt 包，GGUF 不能直接喂给它）。')
+  if (await tcpPortBusy(cfg.LLM_HOST, Number(cfg.LLM_PORT))) {
+    if ((await httpStatus(`${llmBaseUrl()}/v1/models`, 1500)) === 200) {
+      throw new Error(`本地大模型已在运行（端口 ${cfg.LLM_PORT} 健康检查通过）。想换配置请用「重启本地模型」。`)
+    }
+    throw new Error(`端口 ${cfg.LLM_PORT} 已被占用。请修改 config\\launcher.env 的 LLM_PORT。`)
+  }
+  syncSettings()
+  const ctx = basaltCtxFor(model.id)
+  const configFile = logPath('basalt-config.json')
+  writeFileSync(configFile, JSON.stringify(basaltConfig(cfg), null, 2) + '\n', 'utf8')
+  const args = ['serve', '--config', configFile]
+  const proc = spawn(BASALT_EXE, args, {
+    cwd: BASALT_HOME, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, env: basaltEnv(),
+  })
+  proc.stdout.pipe(openLog('llm.out.log'))
+  proc.stderr.pipe(openLog('llm.err.log'))
+  proc.on('exit', () => {
+    state.llm = null
+    clearPidIf('llm', proc.pid)
+    clearLlmRun()
+  })
+  state.llm = { running: true, proc }
+  writePid('llm', proc.pid)
+  const runRec = {
+    pid: proc.pid, engine: 'basalt', ctx, alias: model.id, modelPath: model.path, router: false,
+    kvQuant: basaltKvFor(model.id) || 'default', mtp: mtpEnabled(), extraArgs: '',
+    ctxCap: String(cfg.LLM_CTX_CAP ?? '').trim(), startedAt: new Date().toISOString(),
+  }
+  writeLlmRun(runRec)
+  try {
+    await waitBasaltReady(model.id, proc, 900)   // 冷启动约 20~60s；大模型留足余量
+  } catch (error) {
+    await stopLlm()
+    throw error
+  }
+  writeLlmRun({ ...runRec, loadedAt: new Date().toISOString() })
+  return llmStatus()
+}
+
+/** 6.x：结束本地引擎进程树。Basalt 是 basalt.exe → python(launcher) → python(server) 三层；
+ *  普通的 process.kill(SIGTERM) 在 Windows 只杀父进程，python 服务会变成孤儿继续占着端口，所以用 taskkill /T /F。 */
+async function killLlmTree(pid) {
+  const engine = (() => {
+    try { return String(lastLlmRun()?.engine ?? '').toLowerCase() } catch { return '' }
+  })()
+  const isBasalt = llmEngine() === 'basalt' || engine === 'basalt'
+  if (isBasalt && pid) {
+    try { spawnSync(TASKKILL, ['/PID', String(pid), '/T', '/F'], { windowsHide: true, timeout: 30000 }) } catch { /* 落回通用杀树 */ }
+    await new Promise(resolve => setTimeout(resolve, 800))
+  }
+  await killProcessTree(pid)
+}
+
 export async function stopLlm() {
   selfHeal('llm')
   const cfg = readConfig()
@@ -518,7 +638,7 @@ export async function stopLlm() {
       spawnSync(STRATA_CMD, ['launch', '--stop'], { cwd: STRATA_HOME, encoding: 'utf8', timeout: 60000, windowsHide: true, shell: true })
     } catch { /* 落回杀进程 */ }
   }
-  if (pid) await killProcessTree(pid)
+  if (pid) await killLlmTree(pid)
   // 清掉绕过启动器启动、pid 文件失效但仍占着端口的孤儿进程
   await killPortHolders(Number(cfg.LLM_PORT), pid).catch(() => 0)
   state.llm = null
@@ -926,7 +1046,7 @@ export async function restartLlm() {
   try {
     return await restartService('llm', {
       port: Number(cfg.LLM_PORT),
-      killFirst: pid => killProcessTree(pid),
+      killFirst: pid => killLlmTree(pid),
       start: () => startLlm(),
     })
   } catch (error) {

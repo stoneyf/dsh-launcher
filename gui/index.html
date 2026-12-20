@@ -139,8 +139,8 @@
       <div class="page-head">
         <h1>模型管理</h1>
         <div class="page-actions">
-          <input type="text" id="import-path" placeholder="本地 GGUF 完整路径（如 D:\models\xxx.gguf）" style="width:320px">
-          <button class="btn btn-sm" id="btn-import">导入本地 GGUF</button>
+          <input type="text" id="import-path" placeholder="本地模型路径（.gguf 或 Basalt 的 .basalt）" style="width:340px">
+          <button class="btn btn-sm" id="btn-import">导入本地模型</button>
         </div>
       </div>
 
@@ -168,7 +168,7 @@
         <div class="mp-field">
           <label>推理引擎</label>
           <div class="eng-static" id="bench-engine-label">—</div>
-          <span class="form-hint">由模型决定：Strata 模型走 Strata，其余走 llama.cpp</span>
+          <span class="form-hint">由模型决定：Strata 模型走 Strata，Basalt 模型走 Basalt，其余走 llama.cpp</span>
         </div>
       </div>
 
@@ -330,40 +330,70 @@
     <!-- ============ 维护 ============ -->
     <section id="page-maintain" class="page">
       <div class="page-head"><h1>维护</h1></div>
-      <div class="section-title">启动自检（4.2）<button class="btn btn-ghost btn-xs" id="btn-preflight-run">重新检查</button><button class="btn btn-ghost btn-xs" id="btn-preflight-repair">一键修复</button></div>
-      <div id="preflight-box" class="preflight-box">尚未检查。启动 Harness 时会自动检查。</div>
-      <div class="section-title">环境诊断</div>
-      <div id="diag-list" class="diag-list">加载中……</div>
-      <div class="section-title">版本管理</div>
-      <div id="version-table" class="version-table"></div>
-      <div class="section-title">Strata 版本</div>
-      <div class="version-row">
-        <span class="name">Strata</span>
-        <span class="ver" id="strata-version-info">—</span>
-        <span class="msg" id="strata-msg"></span>
-        <div class="actions">
-          <button class="btn btn-sm" id="btn-strata-check">检查更新</button>
-          <button class="btn btn-sm" id="btn-strata-update">更新到最新</button>
-        </div>
+      <!-- 5.4.62：按对象分区，不再挤一块。全局区 + dsh / llama.cpp / Strata / Basalt 各一张卡片 -->
+      <div class="section-title">全局</div>
+      <div class="maint-card">
+        <div class="maint-card-title">启动自检（4.2）<button class="btn btn-ghost btn-xs" id="btn-preflight-run">重新检查</button><button class="btn btn-ghost btn-xs" id="btn-preflight-repair">一键修复</button></div>
+        <div id="preflight-box" class="preflight-box">尚未检查。启动 Harness 时会自动检查。</div>
+        <div class="maint-card-title" style="margin-top:12px">环境诊断</div>
+        <div id="diag-list" class="diag-list">加载中……</div>
       </div>
-      <details class="changelog">
-        <summary>Strata 版本说明</summary>
-        <p><a href="https://github.com/Niko1221/Strata/releases" target="_blank" rel="noopener">github.com/Niko1221/Strata/releases ↗</a>（更新 = 下载新引擎 + 验签 + 试启动，失败自动回滚）</p>
-      </details>
-      <div class="section-title">启动器版本</div>
-      <div class="version-row">
-        <span class="name">启动器 V5</span>
-        <span class="ver">当前 <b id="launcher-version">—</b></span><a class="ver-notes" href="https://github.com/stoneyf/dsh-launcher" target="_blank" rel="noopener">github.com/stoneyf/dsh-launcher ↗</a>
-        <span class="msg" id="launcher-msg"></span>
-        <div class="actions">
-          <select id="launcher-version-select" class="version-select" title="已安装 + GitHub 历史版本"></select>
-          <button class="btn btn-sm" id="btn-launcher-restart">重启生效</button>
-        </div>
+      <div class="section-title">Harness（dsh）</div>
+      <div class="maint-card">
+        <div id="maint-dsh"></div>
       </div>
-      <details class="changelog">
-        <summary>更新日志（Changelog）</summary>
-        <pre id="launcher-changelog"></pre>
-      </details>
+      <div class="section-title">llama.cpp</div>
+      <div class="maint-card">
+        <div id="maint-llama"></div>
+      </div>
+      <div class="section-title">Strata</div>
+      <div class="maint-card">
+        <div class="version-row">
+          <span class="name">Strata（控制程序）</span>
+          <span class="ver" id="strata-control-ver">—</span>
+          <span class="msg" id="strata-msg"></span>
+          <div class="actions">
+            <button class="btn btn-sm" id="btn-strata-check">检查更新</button>
+            <button class="btn btn-sm" id="btn-strata-update">更新到最新</button>
+          </div>
+        </div>
+        <div id="maint-strata-engines"></div>
+        <div class="section-note" style="margin:4px 0 0">上行为 Strata 本体（control）；下两行是它按模型家族调用的引擎本体（strata / strata-q4-lite），随「更新到最新」一起升级。模型本体在模型页管理。</div>
+        <details class="changelog">
+          <summary>Strata 版本说明</summary>
+          <p><a href="https://github.com/Niko1221/Strata/releases" target="_blank" rel="noopener">github.com/Niko1221/Strata/releases ↗</a>（更新 = 下载新引擎 + 验签 + 试启动，失败自动回滚）</p>
+        </details>
+      </div>
+      <div class="section-title">Basalt</div>
+      <div class="maint-card">
+        <div class="version-row">
+          <span class="name">Basalt 引擎</span>
+          <span class="ver" id="basalt-version-info">—</span>
+          <span class="msg" id="basalt-msg"></span>
+          <div class="actions">
+            <select id="basalt-version-select" class="version-select" title="已装 + GitHub 历史版本；选中即安装"></select>
+            <button class="btn btn-sm" id="btn-basalt-update">更新到最新</button>
+          </div>
+        </div>
+        <div id="maint-basalt"></div>
+        <div class="section-note" style="margin:4px 0 0">引擎来自 github.com/jesdga95/basalt 的 releases；模型本体在模型页管理（models\basalt）。</div>
+      </div>
+      <div class="section-title">启动器</div>
+      <div class="maint-card">
+        <div class="version-row" style="border:none;box-shadow:none;background:transparent;padding:0">
+          <span class="name">启动器 V5</span>
+          <span class="ver">当前 <b id="launcher-version">—</b></span><a class="ver-notes" href="https://github.com/stoneyf/dsh-launcher" target="_blank" rel="noopener">github.com/stoneyf/dsh-launcher ↗</a>
+          <span class="msg" id="launcher-msg"></span>
+          <div class="actions">
+            <select id="launcher-version-select" class="version-select" title="已安装 + GitHub 历史版本"></select>
+            <button class="btn btn-sm" id="btn-launcher-restart">重启生效</button>
+          </div>
+        </div>
+        <details class="changelog">
+          <summary>更新日志（Changelog）</summary>
+          <pre id="launcher-changelog"></pre>
+        </details>
+      </div>
       <div id="update-log" class="update-log hidden">
         <div class="section-title">更新日志 <button class="btn btn-ghost btn-xs" id="btn-update-log-clear">清空</button></div>
         <div id="update-progress" class="progress-outer hidden"><div class="progress-inner"></div></div>
@@ -373,7 +403,7 @@
       <div class="about-features">
         <b>DSH 启动器主要功能：</b>
         <ul>
-          <li>一键启动 / 停止 / 重启 本地大模型（llama.cpp）与 Harness (dsh)；关窗收进托盘，服务后台不停</li>
+          <li>一键启动 / 停止 / 重启 本地大模型（llama.cpp / Strata / Basalt）与 Harness (dsh)；关窗收进托盘，服务后台不停</li>
           <li>模型管理：导入本地 GGUF、多模型热切换（router）、删除；下载任务带断点续传（模型广场已移除）</li>
           <li>版本管理：harness / llama / node / 启动器 的更新、回滚、在已装版本与 GitHub 历史版本间切换</li>
           <li>开机自启（后台静默 + 托盘；可单独勾选「开机自动启动服务」自动拉起本地大模型和 Harness）、更新提示；对话删除已移到 Harness 网页端（右侧边栏「对话」标签）</li>

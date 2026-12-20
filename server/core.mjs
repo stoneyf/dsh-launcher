@@ -12,7 +12,7 @@ import { spawnSync } from 'node:child_process'
 import { createRequire } from 'node:module'
 import net from 'node:net'
 
-export const LAUNCHER_VERSION = '5.4.57'
+export const LAUNCHER_VERSION = '5.4.64'
 
 const serverDir = dirname(fileURLToPath(import.meta.url))
 /** 根目录：默认取 server 上一级；DSH_LAUNCHER_ROOT 可覆盖（与传给 dsh 进程的同名变量一致，便于测试与外部发现）。 */
@@ -132,6 +132,121 @@ export function strataModelList() {
   } catch { return [] }
 }
 
+// ---------- Basalt 推理引擎（6.x：Blackwell 专用本地引擎，.basalt 单文件模型） ----------
+/** Basalt 安装根（vendor\basalt\app，可用 BASALT_HOME 覆盖）。入口 bin\basalt.exe，Python 服务在 .venv。 */
+export const BASALT_HOME = process.env.BASALT_HOME || join(ROOT, 'vendor', 'basalt', 'app')
+export const BASALT_EXE = join(BASALT_HOME, 'bin', 'basalt.exe')
+export const BASALT_DIR = join(DIRS.models, 'basalt')
+/** Basalt 的数据/缓存目录。引擎日志默认写 ~/.cache/basalt——子进程把 HOME/USERPROFILE 指到这里，不写 C 盘。 */
+export const BASALT_DATA = process.env.BASALT_DATA || join(ROOT, 'vendor', 'basalt', 'data')
+export function basaltInstalled() {
+  return existsSync(BASALT_EXE) && existsSync(join(BASALT_HOME, '.venv', 'Scripts', 'python.exe'))
+}
+/** Basalt 子进程环境：缓存/日志落在启动器目录内（与 Strata 的 LOCALAPPDATA 同理）。 */
+export function basaltEnv(extra) {
+  const home = join(BASALT_DATA, 'home')
+  try { mkdirSync(home, { recursive: true }) } catch { /* 建不出来就交给默认 */ }
+  return {
+    ...process.env,
+    HOME: home,
+    USERPROFILE: home,
+    XDG_CACHE_HOME: join(home, '.cache'),
+    ...(extra || {}),
+  }
+}
+/** models\basalt 下已装模型：[{id, fileName, path, size, state}]，id = 文件名去 .basalt。 */
+export function basaltModelList() {
+  try {
+    return readdirSync(BASALT_DIR, { withFileTypes: true })
+      .filter(e => e.isFile() && /\.basalt$/i.test(e.name))
+      .map(e => e.name)
+      .sort((a, b) => a.localeCompare(b))
+      .map(n => {
+        const p = join(BASALT_DIR, n)
+        let size = 0
+        try { size = statSync(p).size } catch { /* 忽略 */ }
+        return { id: n.replace(/\.basalt$/i, ''), fileName: n, path: p, size, state: 'present' }
+      })
+  } catch { return [] }
+}
+/** Basalt 下当前选的模型（BASALT_MODEL 优先，否则第一个已装模型）。 */
+export function basaltModelId() {
+  const list = basaltModelList()
+  if (!list.length) return null
+  const want = String(readConfig().BASALT_MODEL ?? '').trim().toLowerCase()
+  return list.find(m => m.id.toLowerCase() === want || m.fileName.toLowerCase() === want) ?? list[0]
+}
+/** Basalt 各模型族原生上下文上限（来自 Basalt 0.10.0 docs/models/index.md）。
+ *  0 = 让模型包自己决定（GLM-5.3-Flash 这类「context 跟包走」的 / 不认识的模型）。 */
+export function basaltNativeContext(name) {
+  const s = String(name ?? '').toLowerCase()
+  if (!s) return 0
+  if (/qwen4|qwen-4|qwen4exp/.test(s)) return 1048576
+  if (/flash-next|flash_next|qwen3[._-]?8.*flash/.test(s)) return 262144
+  if (/qwen3[._-]?6|qwen36/.test(s)) return 262144
+  if (/27b|qwen3[._-]?8|qwen38/.test(s)) return 262144
+  if (/gemma/.test(s)) return 262144
+  if (/deepseek|hy4|inkling|ernie|mistral|muse|glimmer/.test(s)) return 1048576
+  if (/glm/.test(s)) return 0
+  if (/qwen/.test(s)) return 262144
+  return 0
+}
+/** Basalt 模型的上下文：取 LLM_CTX（数字）/ LLM_CTX_CAP（auto，默认 128K），再按模型族上限夹住。 */
+export function basaltCtxFor(name) {
+  const cfg = readConfig()
+  const raw = String(cfg.LLM_CTX ?? '').trim()
+  const cap = Number(cfg.LLM_CTX_CAP) || 0
+  const want = raw !== '' && raw.toLowerCase() !== 'auto' ? (Number(raw) || 131072) : (cap > 0 ? cap : 131072)
+  const max = basaltNativeContext(name)
+  return Math.max(2048, max > 0 ? Math.min(want, max) : want)
+}
+/** Basalt KV 缓存格式（auto = 支持 int8 的族用 int8，其余交给模型默认；可用 BASALT_KV 显式覆盖）。 */
+export function basaltKvFor(name) {
+  const s = String(name ?? '').toLowerCase()
+  const cfg = readConfig()
+  const ask = String(cfg.BASALT_KV ?? '').trim().toLowerCase()
+  if (ask && ask !== 'auto') return ask
+  if (/qwen4|qwen-4|qwen3[._-]?8|qwen38|qwen3[._-]?6|qwen36|inkling|mistral|muse|glimmer/.test(s)) return 'int8'
+  return ''
+}
+/** Basalt 图片输入模式：默认 dynamic（在看图时借专家缓存槽位，不常驻显存）；BASALT_VISION=off 可关。 */
+export function basaltVisionMode(name) {
+  const s = String(name ?? '').toLowerCase()
+  const v = String(readConfig().BASALT_VISION ?? 'dynamic').trim().toLowerCase()
+  if (!v || v === '0' || v === 'false' || v === 'off') return ''
+  if (/ernie|glm/.test(s)) return ''
+  if (v === 'cpu' || v === 'gpu') return v
+  return 'dynamic'
+}
+/** 生成 Basalt 的 basalt_config.json（version 2，可多模型按需热切换）。
+ *  当前模型排第一（Basalt 启动时加载第一个条目）；所有已装 .basalt 都列进去，dsh 下拉选谁就按需加载谁。 */
+export function basaltConfig(cfg = readConfig()) {
+  const list = basaltModelList()
+  const cur = basaltModelId()
+  const ordered = cur ? [cur, ...list.filter(m => m.id !== cur.id)] : list
+  const models = ordered.map(m => {
+    const entry = { model: m.path.replace(/\\/g, '/'), alias: m.id }
+    if (basaltNativeContext(m.id) > 0) entry['max-context'] = basaltCtxFor(m.id)
+    const kv = basaltKvFor(m.id)
+    if (kv) entry.kv = kv
+    const vision = basaltVisionMode(m.id)
+    if (vision) entry.vision = vision
+    if (!mtpEnabled()) entry.spec = 0
+  // 5.4.61：PLE 读法（direct/ram），写进 basalt-config.json 的逐模型 "ple-io" 键。
+  // direct = n-gram 表从 SSD 按 4KiB 读行（不占引擎内存）；ram = 整表锁进内存（读行快但吃 RAM）。
+  // 2026-12-21：自建 NVFP4+Q8PLE 混合包的 PLE 是 Q8_0（20.3GiB），引擎默认把整表映射进内存，
+  // 32GB 机器上可用内存被压到只剩几个 GB（host VMM cap 告警、长提示解码掉速）。
+  const pleIo = String(cfg.BASALT_PLE_IO ?? '').trim().toLowerCase()
+    if (pleIo === 'direct' || pleIo === 'ram') entry['ple-io'] = pleIo
+    return entry
+  })
+  return {
+    version: 2,
+    models,
+    server: { host: cfg.LLM_HOST, port: Number(cfg.LLM_PORT), 'max-loaded-models': 1 },
+  }
+}
+
 /** 模型 id → {family, size}：id 形如 `qwen4-35b-a3b-compact`（带家族前缀）。 */
 export function strataSplitId(id) {
   const s = String(id ?? '').trim().toLowerCase()
@@ -146,9 +261,12 @@ export function strataSplitId(id) {
   return null
 }
 
-/** 当前选的本地推理引擎：'strata' | 'llamacpp'。 */
+/** 当前选的本地推理引擎：'strata' | 'basalt' | 'llamacpp'。 */
 export function llmEngine() {
-  return String(readConfig().LLM_ENGINE ?? '').trim().toLowerCase() === 'strata' ? 'strata' : 'llamacpp'
+  const v = String(readConfig().LLM_ENGINE ?? '').trim().toLowerCase()
+  if (v === 'strata') return 'strata'
+  if (v === 'basalt') return 'basalt'
+  return 'llamacpp'
 }
 
 /** Strata 下要跑哪个模型：配置的 STRATA_MODEL 优先，否则取第一个 present 的。 */
@@ -232,14 +350,15 @@ export function patchHarnessCompactionBasic(localTargets = [], llamaTargets = []
   } catch { /* 写不进去（只读安装/权限）：不阻塞启动，用户仍可用云端模型 */ }
 }
 
-/** 本地模型在 Harness 里声明的 maxTokens（5.4.29）。窗口的 1/8，最少 2048、最多 8192。
- *  背景：64K 窗口下如果 maxTokens 取满额（32768），加上 compaction 的 headroom（默认等于窗口）
- *  会超出窗口本身，切换模型时压缩直接失败：
+/** 本地模型在 Harness 里声明的 maxTokens（5.4.29；5.4.60 上限 8192 → 131072）。
+ *  取窗口的 1/8，最少 2048、最多 131072（128K）。背景：64K 窗口下如果 maxTokens 取满额（32768），加上
+ *  compaction 的 headroom（默认等于窗口）会超出窗口本身，切换模型时压缩直接失败：
  *  `reserves 32768 completion tokens and 65536 headroom tokens of its 65536-token context window`。
- *  配套：profile 的 `dsh-compaction-basic` 里给本地模型写 headroomTokens 16384。 */
+ *  配套：profile 的 `dsh-compaction-basic` 里给本地模型写 headroomTokens 16384。
+ *  1M 窗口 → 131072（128K）；256K → 32768；64K → 8192（仍按窗口自动缩放）。 */
 export function localMaxTokens(ctx) {
   const n = Math.floor(Number(ctx) / 8)
-  return Math.max(2048, Math.min(8192, n || 4096))
+  return Math.max(2048, Math.min(131072, n || 4096))
 }
 
 /** Strata 模型能不能看图（5.4.25）。判据是**构建类型**，不是引擎版本： *  - GGUF 构建（Unsloth 的 UD-* / ISTA 的 GSQ-*，`--model ud-q4_k_xl --family …`）跑在 strata.exe 上，
@@ -369,6 +488,15 @@ export const CONFIG_DEFAULTS = {
   LLM_ENGINE: '',
   // 5.1.9：Strata 下要跑的模型 id（如 qwen4-35b-a3b-compact）。留空 = 取第一个已装好的。
   STRATA_MODEL: '',
+  // 6.x：Basalt 引擎。BASALT_MODEL = models\basalt 下的文件名（去 .basalt）；留空 = 取第一个已装模型。
+  // BASALT_VISION = dynamic（默认）/ off；其余参数（上下文、KV）沿用 LLM_CTX / LLM_CTX_CAP 和模型族规则。
+  BASALT_MODEL: '',
+  BASALT_VISION: 'dynamic',
+  // 6.x：Basalt 的 n-gram 表（PLE）读法，写进 basalt-config.json 的逐模型 "ple-io" 键。
+  // 'direct'（默认）= 表从 SSD 按 4KiB 读行，不占引擎内存；'ram' = 整表锁进内存（读行更快但吃 RAM）。
+  // 2026-12-21：自建 NVFP4+Q8PLE 混合包的 PLE 是 Q8_0（20.3GiB），引擎默认把它整个映射进内存，
+  // 32GB 机器上可用内存被压到只剩几个 GB（host VMM cap 告警、长提示解码掉速）。设 direct 让表回到 SSD。
+  BASALT_PLE_IO: 'direct',
   // 追加给 llama-server 的额外命令行参数（空格分隔）。默认留空 = 保持"思考"开启。
   // 历史：2026-09-24 这里曾是 '--reasoning off'，为修「DSH 端 llm-deepseek 按
   // thinking: disabled 构造请求、与回传的 reasoning_content 对不上（报
@@ -877,6 +1005,10 @@ function applyCtxCap(ctx) {
 export function resolveCtx() {
   const cfg = readConfig()
   const raw = String(cfg.LLM_CTX ?? '').trim().toLowerCase()
+  if (llmEngine() === 'basalt') {
+    const bm = basaltModelId()
+    return bm ? basaltCtxFor(bm.id) : 131072
+  }
   if (llmEngine() === 'strata') {
     const cap = Number(cfg.LLM_CTX_CAP) || 0
     if (raw !== 'auto' && raw !== '') return Number(cfg.LLM_CTX) || 32768
@@ -988,7 +1120,7 @@ export function buildLlmPreset() {
       // 刚测出来的 current 抹掉，插件门禁只能退回公式值（实测 2026-12-08 17:56：bench 测完
       // 1 秒后 restore 就把它清了）。凡是 prev 里有 current 的键，原样带过来。
       if (!(k in fresh)) {
-        if (k.startsWith('strata:')) fresh[k] = prev[k]
+        if (k.startsWith('strata:') || k.startsWith('basalt:')) fresh[k] = prev[k]
         continue
       }
       if (prev[k]?.current) fresh[k].current = prev[k].current
@@ -1027,6 +1159,28 @@ export function perModelVram() {
  *             kvQuant:string, router:boolean, fits:boolean|null}} */
 export function estimateVram() {
   const cfg = readConfig()
+  if (llmEngine() === 'basalt') {
+    // Basalt 自己决定权重/专家放显存还是内存（放不下的专家溢到 RAM），没有 llama.cpp 那种确定性公式；
+    // 这里只报模型文件体积与目标窗口，fits=null 表示「由引擎运行时决定」，不虚报装得下/装不下。
+    const bm = basaltModelId()
+    const totalVramMiB = getTotalVramMiB()
+    const modelMiB = bm ? Math.round(bm.size / 1048576) : 0
+    return {
+      model: bm?.path ?? '',
+      modelMiB,
+      cpuOffloadMiB: 0,
+      kvMiB: null,
+      overheadMiB: 0,
+      totalMiB: modelMiB,
+      totalVramMiB,
+      freeMiB: totalVramMiB ? totalVramMiB - modelMiB : null,
+      ctx: resolveCtx(),
+      kvQuant: 'int8/auto',
+      router: false,
+      fits: null,
+      engine: 'basalt',
+    }
+  }
   const model = vramTargetModelPath()
   const probe = probeModel(model)
   const ctx = resolveCtx()
@@ -1088,6 +1242,18 @@ export function readProfileEntry(id) {
     if (row && typeof row === 'object' && row.id === id) target = row
   }
   return target
+}
+
+/** 是否应由启动器补写默认模型 `auto/auto`（2026-12-20）。
+ *  只在「这个 profile 还没被启动器接管过」（profile patch 里没有 `llm-pi-ai`）或
+ *  「默认模型指向的本地模型已经不存在」时补。
+ *  关键：profile 已有 `llm-pi-ai` 却缺 `agent-default-model`，说明用户显式选的是
+ *  dsh-base 自带默认（deepseek-official/deepseek-flash）——dsh 的 config-editor 会
+ *  把与继承值相同的覆盖删掉——这里绝不能再补回 auto/auto，否则用户每次启动/保存设置
+ *  都会被重置成 Auto。
+ */
+export function shouldSeedAutoDefault({ hasDefault, danglingLocal, firstProfileSync }) {
+  return danglingLocal === true || (hasDefault !== true && firstProfileSync === true)
 }
 
 export function syncSettings() {
@@ -1203,14 +1369,44 @@ export function syncSettings() {
       models: declareImage ? strataModels.map(m => ({ ...m, input: ['text', 'image'] })) : strataModels,
     }
   }
+  // ---------- Basalt provider（6.x）----------
+  // 与 Strata 同样的策略：把 models\basalt 下所有 .basalt 都列给 dsh（当前模型排最前），
+  // 模型没在跑时加「（Basalt 未运行）」标记。Basalt 服务端自己按请求的 model 别名热切换。
+  const basaltList = basaltModelList()
+  let localBasalt = null
+  if (basaltList.length > 0) {
+    const bmCur = basaltModelId()
+    const orderedBm = bmCur ? [bmCur, ...basaltList.filter(m => m.id !== bmCur.id)] : basaltList
+    const basaltModels = orderedBm.map((m) => {
+      const mctx = basaltCtxFor(m.id)
+      return {
+        id: m.id,
+        contextWindow: mctx,
+        maxTokens: localMaxTokens(mctx),
+        ...(modlensAutoRead() || basaltVisionMode(m.id) ? { input: ['text', 'image'] } : {}),
+        ...(bmCur && m.id === bmCur.id ? {} : { name: `${m.id}（未加载，会热切换）` }),
+      }
+    })
+    localBasalt = {
+      displayName: 'Basalt',
+      api: 'openai-completions',
+      baseURL: `http://${cfg.LLM_HOST}:${llmPort}/v1`,
+      apiKeyEnv: 'LLM_API_KEY',
+      models: basaltModels,
+    }
+  }
   // 5.4.16：给「没在跑的那个引擎」的模型名加标记（用户 2026-12-09「没跑引擎对应的模型直接灰色」）。
   // dsh 的模型下拉里**没有模型级禁用/灰色字段**（disabled 只用在会话被锁和搜索框 busy），
   // `PiAiModelProfile` 只有 `name`（显示名，默认用 id）——所以退一步用显示名标出来：
   // 仍然可选、不被隐藏，但一眼能看出哪个要切引擎。换引擎后下次同步自动去掉标记。
-  const llamaRunning = llmEngine() !== 'strata'
+  const activeEngine = llmEngine()
+  const llamaRunning = activeEngine === 'llamacpp'
   if (!llamaRunning) for (const m of llamaModels) m.name = `${m.id}（llama.cpp 未运行）`
-  if (localStrata !== null && llamaRunning) {
+  if (localStrata !== null && activeEngine !== 'strata') {
     for (const m of localStrata.models) m.name = `${m.id}（Strata 未运行）`
+  }
+  if (localBasalt !== null && activeEngine !== 'basalt') {
+    for (const m of localBasalt.models) m.name = `${m.id}（Basalt 未运行）`
   }
   const localLlama = {
     displayName: 'llama.cpp',
@@ -1224,6 +1420,8 @@ export function syncSettings() {
   // （用户 2026-12-10「将DeepSeek模型合并一下，重复了」）。检测到内置插件就删掉 pi-ai 那条。
   const hasBuiltinDeepseek = existsSync(join(DIRS.harness, 'node_modules', '@deepseek-ai', 'dsh-llm-deepseek-api-key'))
   const existing = readProfileEntry('llm-pi-ai')
+  // 这个 profile 是否第一次被启动器同步（还没有 llm-pi-ai 条目）。只有首次才补 Auto 种子。
+  const firstProfileSync = existing === null
   // 不论 profile 里有没有旧的 llm-pi-ai 条目，都要把本地 provider 写全（旧的写法在
   // 「条目不存在」时什么都写不进去 → 首次启动模型下拉是空的，踩过一次）。
   const merged = (existing?.config?.providers && typeof existing.config.providers === 'object')
@@ -1232,30 +1430,38 @@ export function syncSettings() {
   merged['local-llama'] = localLlama
   if (localStrata) merged['local-strata'] = localStrata
   else delete merged['local-strata']        // 没有 Strata 模型时别留一条会 404 的空路由
+  if (localBasalt) merged['local-basalt'] = localBasalt
+  else delete merged['local-basalt']        // 没有 Basalt 模型时别留一条会 404 的空路由
   if (hasBuiltinDeepseek) delete merged.deepseek
   const piConfig = { providers: merged }
-  // 默认模型（4.5.6 起改）：启动器**不再替用户指定具体本地模型**。
-  // 以前每次都写 `provider: local-llama, model: <当前文件>`，带来两个坏事：
-  //   ① 把 Auto 路由架空 —— 会话一上来就拿到具体模型，dsh-tasks 的 Auto 适配器
-  //      （provider=auto/model=auto）根本不会被问到，"Auto 作为默认"名存实亡；
-  //   ② 每次启动都覆盖掉用户在界面里显式选的模型。
-  // 现在启动器只负责"告诉 Harness 本机有哪些本地模型"（上面 llm-pi-ai 的 provider 清单），
-  // 默认模型交给 Auto。仅当这一条**缺失**、或指向一个**已经不存在的本地模型**时，
-  // 才补一个种子值 `auto/auto`；其余情况（已是 auto/auto、用户显式选的云端模型、
-  // 指向一个确实存在的本地模型）一律原样保留、不覆盖。
+  // 默认模型（4.5.6 起）：启动器只负责"告诉 Harness 本机有哪些本地模型"
+  // （上面 llm-pi-ai 的 provider 清单），默认模型交给用户 / Auto。
+  // 种子 `auto/auto` 只在**首次接管这个 profile**、或默认指向一个**已经不存在的本地模型**
+  // 时才补；其余情况（已是 auto/auto、用户显式选的云端/本地模型、以及缺条目但已经被
+  // 启动器接管过的 profile）一律原样保留、不覆盖。
+  // 2026-12-20 踩坑：用户选 dsh 内置默认 deepseek-flash 时，config-editor 会删掉与
+  // 继承值相同的覆盖；以前把「缺条目」当成「没设过」而补 auto/auto，每次启动/保存设置
+  // 都把用户指定的模型重置回 Auto。现在用 firstProfileSync 区分。
   const entries = [{ id: 'llm-pi-ai', name: '@deepseek-ai/dsh-llm-pi-ai', config: piConfig }]
   // 5.4.29：本地模型的 compaction 预算写在 **dsh-base 的 cordis.patch.yml**（`compaction-basic` 在那里是
   //   **嵌套条目**，profile 顶层 patch 写同 id 匹配不上，配置会被静默忽略——踩过一次）。
   //   这里不再往 profile 里塞 compaction 条目，改用 patchHarnessCompactionBasic() 直接补 dsh-base 那一份。
-  patchHarnessCompactionBasic(localStrata && sm ? [{ provider: 'local-strata', model: sm.id, contextWindow: Number(localStrata?.models?.[0]?.contextWindow) || ctx }] : [], llamaModels.map(m => ({ provider: 'local-llama', model: m.id, contextWindow: Number(m?.contextWindow) || ctx })))
+  const localCompactionTargets = [
+    ...(localStrata && sm ? [{ provider: 'local-strata', model: sm.id, contextWindow: Number(localStrata?.models?.[0]?.contextWindow) || ctx }] : []),
+    ...(localBasalt ? localBasalt.models.map(m => ({ provider: 'local-basalt', model: m.id, contextWindow: m.contextWindow || ctx })) : []),
+  ]
+  patchHarnessCompactionBasic(localCompactionTargets, llamaModels.map(m => ({ provider: 'local-llama', model: m.id, contextWindow: Number(m?.contextWindow) || ctx })))
   patchCompactionDefault()
   const curDefault = readProfileEntry('agent-default-model')?.config
   const hasDefault = curDefault !== null && curDefault !== undefined
     && typeof curDefault.provider === 'string' && typeof curDefault.model === 'string'
-  const danglingLocal = hasDefault
-    && (curDefault.provider === 'local-llama' || curDefault.provider === 'local-strata')
-    && ![...llamaModels, ...(localStrata?.models ?? [])].some(m => m.id === curDefault.model)
-  if (!hasDefault || danglingLocal) {
+  const defaultPool = !hasDefault ? null
+    : curDefault.provider === 'local-llama' ? llamaModels
+      : curDefault.provider === 'local-strata' ? (localStrata?.models ?? [])
+        : curDefault.provider === 'local-basalt' ? (localBasalt?.models ?? [])
+          : null
+  const danglingLocal = defaultPool !== null && !defaultPool.some(m => m.id === curDefault.model)
+  if (shouldSeedAutoDefault({ hasDefault, danglingLocal, firstProfileSync })) {
     entries.push({
       id: 'agent-default-model',
       name: '@deepseek-ai/dsh-agent-default-model',
@@ -1271,19 +1477,22 @@ export function syncSettings() {
   const tasksEntry = readProfileEntry('dsh-tasks-yf')
   const tLocal = tasksEntry?.config?.model?.local
   if (tLocal && typeof tLocal === 'object') {
-    // 关键：**只有引擎确实是 Strata 时**才让 Auto 指向 local-strata。
-    // localStrata 现在「永远列给下拉框」（引擎不是 Strata 也在，标「Strata 未运行」），
-    // 但那只是目录展示；拿它去写 Auto 的路由目标会导致
-    // `pi-ai provider "local-strata" has no configured model "<llama 模型 id>"`，Auto 失效。
+    // 关键：**只有引擎确实是 Strata / Basalt 时**才让 Auto 指向对应 provider。
+    // 其它引擎的 provider 只是目录展示（名字带「未运行」），拿它去写 Auto 路由目标会导致
+    // `pi-ai provider "local-xxx" has no configured model "..."`，Auto 失效。
     const routingStrata = llmEngine() === 'strata' && localStrata !== null
-    const wantProvider = routingStrata ? 'local-strata' : 'local-llama'
+    const routingBasalt = llmEngine() === 'basalt' && localBasalt !== null
+    const wantProvider = routingStrata ? 'local-strata' : (routingBasalt ? 'local-basalt' : 'local-llama')
     const poolFirst = Array.isArray(tLocal.pool) ? tLocal.pool[0]?.id : null
     // 2026-12-10 修：引擎=llama 时原来取 poolFirst（池子第一条），而池子第一条
     // 正是 Strata 的 35B → 写进 local-llama 下就成了「provider local-llama has no
     // configured model qwen4-…」，Auto 整组加载失败（用户看到「Auto 又没了」）。
     // 应该取 llama 实际有的模型：llamaModels[0]（router 模式 = models\ 里的 gguf）
     // 或当前运行模型 id，最后才退回池子第一条。
-    const wantName = routingStrata ? strataEngineAlias(sm.id) : (llamaModels.some(m => m.id === id) ? id : (llamaModels[0]?.id ?? (id || poolFirst || tLocal.name)))
+    const bmRoute = basaltModelId()
+    const wantName = routingStrata ? strataEngineAlias(sm.id)
+      : routingBasalt ? (bmRoute?.id ?? localBasalt.models[0]?.id ?? (id || poolFirst || tLocal.name))
+        : (llamaModels.some(m => m.id === id) ? id : (llamaModels[0]?.id ?? (id || poolFirst || tLocal.name)))
     // 5.4.28：**pool 也要跟着换**（用户 2026-12-09「无法切换本地模型」）。
     //   dsh-tasks 用 pool[].id 去匹配服务器 `/v1/models` 自报的 id；换了模型（如 .strata → GGUF）后
     //   池里还是旧 id（`Qwen4-35B-A3B-Uncensored-Q4_K_M`，已删）→ 匹配不上 → Auto 组没有本候选 → 切不过去。
@@ -1295,14 +1504,20 @@ export function syncSettings() {
     // （实测：池子从 [qwen4, 27B] 被冲成 [新模型]）。改成「present 的全部 strata 模型」，
     // 并且当前模型不在池里时**追加**而不是整体重写。
     const strataPresentIds = routingStrata ? strataModelList().filter(m => m.state === 'present').map(m => m.id) : []
-    const serverIds = routingStrata ? [strataEngineAlias(sm.id), ...strataPresentIds.map(strataEngineAlias)] : llamaModels.map(m => m.id)
+    const serverIds = routingStrata
+      ? [strataEngineAlias(sm.id), ...strataPresentIds.map(strataEngineAlias)]
+      : routingBasalt ? localBasalt.models.map(m => m.id) : llamaModels.map(m => m.id)
     const poolHasCurrent = Array.isArray(tLocal.pool) && tLocal.pool.some(p => serverIds.includes(String(p?.id ?? '')))
-    if (routingStrata && !poolHasCurrent) {
+    // 当前本地模型的 tasks/vision 标记：Strata/Basalt 各自按自己的规则给
+    const routeVision = routingStrata ? strataModelReadsPictures(sm.id)
+      : routingBasalt ? (Boolean(basaltVisionMode(wantName)) || modlensAutoRead())
+        : false
+    if ((routingStrata || routingBasalt) && !poolHasCurrent) {
       const tasks = Array.isArray(tLocal.pool?.[0]?.tasks) ? tLocal.pool[0].tasks : ['default', 'long', 'quality', 'safety']
-      newPool = [{ id: strataEngineAlias(sm.id), tasks, ...(strataModelReadsPictures(sm.id) ? { vision: true } : {}) }]
-    } else if (routingStrata && Array.isArray(tLocal.pool) && !tLocal.pool.some(p => String(p?.id ?? '') === strataEngineAlias(sm.id))) {
+      newPool = [{ id: wantName, tasks, ...(routeVision ? { vision: true } : {}) }]
+    } else if ((routingStrata || routingBasalt) && Array.isArray(tLocal.pool) && !tLocal.pool.some(p => String(p?.id ?? '') === wantName)) {
       const tasks = Array.isArray(tLocal.pool[0]?.tasks) ? tLocal.pool[0].tasks : ['default', 'long', 'quality', 'safety']
-      newPool = [...tLocal.pool, { id: strataEngineAlias(sm.id), tasks, ...(strataModelReadsPictures(sm.id) ? { vision: true } : {}) }]
+      newPool = [...tLocal.pool, { id: wantName, tasks, ...(routeVision ? { vision: true } : {}) }]
     }
     const poolChanged = JSON.stringify(newPool) !== JSON.stringify(tLocal.pool)
     if (tLocal.provider !== wantProvider || tLocal.name !== wantName || poolChanged) {
@@ -1457,7 +1672,8 @@ export function effectiveCtx() {
   let ctx = Number(runningLlmRun()?.ctx)
   if (!Number.isInteger(ctx) || ctx <= 0) {
     const rec = lastLlmRun()
-    if (String(rec?.engine ?? '').toLowerCase() === 'strata') ctx = Number(rec?.ctx)
+    const eng = String(rec?.engine ?? '').toLowerCase()
+    if (eng === 'strata' || eng === 'basalt') ctx = Number(rec?.ctx)
   }
   if (Number.isInteger(ctx) && ctx > 0) return ctx
   return resolveCtx()
@@ -1563,12 +1779,15 @@ export function backupDirs(baseDir) {
 export function actualLlmParams(strataRunning = false) {
   const cfg = readConfig()
   const run = strataRunning ? lastLlmRun() : runningLlmRun()
-  const confEngine = String(cfg.LLM_ENGINE ?? '').trim().toLowerCase() === 'strata' ? 'strata' : 'llamacpp'
-  const engine = (run && run.engine === 'strata') || (!run && confEngine === 'strata') ? 'strata' : 'llamacpp'
+  const confRaw = String(cfg.LLM_ENGINE ?? '').trim().toLowerCase()
+  const confEngine = confRaw === 'strata' ? 'strata' : (confRaw === 'basalt' ? 'basalt' : 'llamacpp')
+  const engine = run && (run.engine === 'strata' || run.engine === 'basalt') ? run.engine : (!run ? confEngine : 'llamacpp')
   const base = (p) => String(p ?? '').split(/[\\/]/).pop()
   // router 模式下 alias/modelPath 是 null（服务扫整个 models\ 目录）→ 退到配置里的当前模型
   const model = String(run?.alias ?? base(run?.modelPath) ?? '').trim() ||
-    (engine === 'strata' ? String(cfg.STRATA_MODEL ?? '').trim() : base(cfg.LLM_MODEL))
+    (engine === 'strata' ? String(cfg.STRATA_MODEL ?? '').trim()
+      : engine === 'basalt' ? (basaltModelId()?.id ?? '')
+        : base(cfg.LLM_MODEL))
   return {
     running: Boolean(run),
     engine,

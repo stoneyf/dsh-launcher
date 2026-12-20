@@ -415,21 +415,26 @@ function renderResBars() {
 let paramsModel = null   // 当前选中模型的 gguf 文件名
 let modelPickedByUser = false // 用户手动选过模型后，默认值不再自动纠正（5.2.1）
 
-/** 5.4.8：引擎由模型决定——strata: 前缀走 Strata，其余走 llama.cpp。 */
+/** 5.4.8：引擎由模型决定——strata: 前缀走 Strata，basalt: 前缀走 Basalt，其余走 llama.cpp。 */
 function engineForModel(name) {
-  return String(name ?? '').startsWith('strata:') ? 'strata' : 'llamacpp'
+  const s = String(name ?? '')
+  if (s.startsWith('strata:')) return 'strata'
+  if (s.startsWith('basalt:')) return 'basalt'
+  return 'llamacpp'
 }
 
 /** 引擎 id → 中文/英文显示名（用后端给的 label，取不到就兜底）。 */
 function engineLabelOf(id) {
-  return benchEngines.find(e => e.id === id)?.label ?? (id === 'strata' ? 'Strata' : 'llama.cpp')
+  return benchEngines.find(e => e.id === id)?.label ?? (id === 'strata' ? 'Strata' : (id === 'basalt' ? 'Basalt' : 'llama.cpp'))
 }
 
 /** 5.4.20：从下拉里挑出「当前引擎正在跑的模型」那条；挑不到就返回原值。 */
 function pickRunningModel(sel, fallback) {
   const lm = status?.services?.llm
   if (!lm?.running || !lm?.model) return fallback
-  const cur = lm.engine === 'strata' ? `strata:${lm.model}` : String(lm.model).replace(/\.gguf$/i, '') + '.gguf'
+  const cur = lm.engine === 'strata' ? `strata:${lm.model}`
+    : lm.engine === 'basalt' ? `basalt:${lm.model}`
+      : String(lm.model).replace(/\.gguf$/i, '') + '.gguf'
   const hit = [...sel.options].map(o => o.value).find(v => v === cur)
   return hit ?? fallback
 }
@@ -439,10 +444,11 @@ function renderModelSelect() {
   if (!sel) return
   // 5.1.8：下拉的模型集 = models\ 的 GGUF **并上** Strata 已装的模型（supportMatrix 里
   // 名字带 `strata:` 前缀的那些）—— Strata 的模型在它自己的数据目录，不在 models\ 里，
-  // 不并进来就会出现「选 Strata 引擎 → 无模型可选」。
+  // 不并进来就会出现「选 Strata 引擎 → 无模型可选」。6.x：并上 basalt:（models\basalt\*.basalt）。
   const models = status?.models ?? []
   const strataNames = benchSupport.filter(x => x.name.startsWith('strata:')).map(x => x.name)
-  const all = [...models.map(m => m.name), ...strataNames]
+  const basaltNames = benchSupport.filter(x => x.name.startsWith('basalt:')).map(x => x.name)
+  const all = [...new Set([...models.map(m => m.name), ...strataNames, ...basaltNames])]
   sel.innerHTML = all.length
     ? all.map(name => {
         // 【5.1.1 修】tested 接口的 model 带 .gguf 后缀，统一去后缀比对
@@ -452,24 +458,28 @@ function renderModelSelect() {
         // 5.1.4：有匹配草稿头就标出来，方便知道哪些模型能开 MTP
         const sup = benchSupport.find(x => x.name === name)
         const mtpTag = sup?.mtp ? ' · MTP 可用' : ''
-        const label = name.startsWith('strata:') ? `Strata · ${name.slice('strata:'.length)}` : ggufBase(name)
+        const label = name.startsWith('strata:') ? `Strata · ${name.slice('strata:'.length)}`
+          : name.startsWith('basalt:') ? `Basalt · ${name.slice('basalt:'.length)}`
+            : ggufBase(name)
         return `<option value="${esc(name)}">${esc(label)} · ${tag}${mtpTag}</option>`
       }).join('')
-    : '<option value="">（models 目录为空，请先导入 GGUF）</option>'
+    : '<option value="">（models 目录为空，请先导入 GGUF / .basalt）</option>'
   // 保持上次选择；否则默认第一个**非 Strata** 的模型。
   // 5.2.0：首次渲染时 status.models 还没拉回来，下拉里只有 strata:* 条目 → 会被默认选中，
   // 而参数区的引擎写着「llama.cpp（默认）」，界面自相矛盾；Strata 模型让用户自己选。
   const prev = paramsModel ?? sel.value
-  const hasGguf = [...sel.options].some(o => o.value && !o.value.startsWith('strata:'))
+  const isEngineRef = v => v.startsWith('strata:') || v.startsWith('basalt:')
+  const hasGguf = [...sel.options].some(o => o.value && !isEngineRef(o.value))
   let want = prev && [...sel.options].some(o => o.value === prev) ? prev : ''
   // 5.4.19：没手动选过时，默认选**当前引擎正在跑的模型**（用户 2026-12-09：模型页一直停在 27B）。
   //   status.services.llm.model 是服务实际加载的模型；strata 时它不带前缀 → 拼成 strata:<id> 再比对。
   // 5.4.20：抽成 pickRunningModel()，loadInstalled() 拉到 models 后会再调一次（修时序：
   //   首次渲染时 status.models 还没到位，下拉里只有 strata:* 条目，够不着 GGUF 那条）。
-  if (!modelPickedByUser) want = pickRunningModel(sel, want)
+  const runPick = pickRunningModel(sel, '')
+  if (!modelPickedByUser && runPick) want = runPick
   // 用户没手动选过、当前又是 strata 条目、而且已经有 GGUF 可选 → 纠正成第一个 GGUF
-  if (!modelPickedByUser && hasGguf && (!want || want.startsWith('strata:'))) {
-    want = [...sel.options].map(o => o.value).find(v => v && !v.startsWith('strata:')) ?? want
+  if (!modelPickedByUser && !runPick && hasGguf && (!want || isEngineRef(want))) {
+    want = [...sel.options].map(o => o.value).find(v => v && !isEngineRef(v)) ?? want
   }
   if (!want) want = sel.options[0]?.value ?? ''
   if (want) sel.value = want
@@ -491,7 +501,9 @@ function syncModelSelection() {
   if (target) {
     const engId = engineForModel(name)
     const eng = { id: engId, label: engineLabelOf(engId) }
-    const shown = name?.startsWith('strata:') ? name.slice('strata:'.length) : ggufBase(name)
+    const shown = name?.startsWith('strata:') ? name.slice('strata:'.length)
+      : name?.startsWith('basalt:') ? name.slice('basalt:'.length)
+        : ggufBase(name)
     target.textContent = name && eng ? `按 ${eng.label} + ${shown} 执行` : '按上方选定的引擎 + 模型执行'
   }
 }
@@ -503,7 +515,7 @@ function renderModelParams() {
   // 5.1.8：下拉里可能有 `strata:<id>` 这种不在 models\ 的条目 → 造一个同形状的对象，
   // 否则 find 落空会回落到 models[0]，参数区显示成别的模型。
   let m = models.find(x => x.name === paramsModel)
-  if (!m && paramsModel?.startsWith('strata:')) {
+  if (!m && (paramsModel?.startsWith('strata:') || paramsModel?.startsWith('basalt:'))) {
     m = { name: paramsModel, size: 0, active: false, ctx: null, ctxSource: null, bench: null }
   }
   m = m ?? models[0]
@@ -511,7 +523,9 @@ function renderModelParams() {
   box.classList.remove('hidden')
   const base = paramsModel?.startsWith('strata:')
     ? `Strata · ${paramsModel.slice('strata:'.length)}`
-    : ggufBase(m.name)
+    : paramsModel?.startsWith('basalt:')
+      ? `Basalt · ${paramsModel.slice('basalt:'.length)}`
+      : ggufBase(m.name)
   $('#mp-title').textContent = `${base} 参数`
   // 5.4.8：引擎只显示、不选——由所选模型决定
   // 5.4.9：只保留顶部「引擎与模型」那一处显示（用户：推理引擎有两个地方显示，重复了去掉一个）
@@ -613,16 +627,18 @@ async function applyModelParams() {
   let ctx = 0
   if (selVal === 'custom') ctx = Number($('#mp-ctx-custom')?.value) || 0
   else if (selVal) ctx = Number(selVal) || 0
+  const selectedName = $('#bench-model')?.value || paramsModel || ''
+  const selectedEngine = engineForModel(selectedName)
   const body = {
     LLM_CTX_CAP: ctx > 0 ? String(ctx) : '',
     LLM_KV_QUANT: $('#mp-kv').value,
     LLM_CPU_MOE: $('#mp-moe').value,
     LLM_MTP: $('#mp-mtp')?.value ?? '1',
     LLM_EXTRA_ARGS: readExtraArgs(),
-    // 5.4.8：引擎与 Strata 模型都由所选模型推导（strata:<id> → Strata + 那个 id）
-    LLM_ENGINE: engineForModel($('#bench-model')?.value || paramsModel) === 'strata' ? 'strata' : '',
-    STRATA_MODEL: String(($('#bench-model')?.value || paramsModel || '')).startsWith('strata:')
-      ? String($('#bench-model')?.value || paramsModel).slice('strata:'.length) : '',
+    // 5.4.8：引擎与具体模型都由所选模型推导（strata:<id> / basalt:<id> → 对应引擎 + 那个 id）
+    LLM_ENGINE: selectedEngine === 'strata' || selectedEngine === 'basalt' ? selectedEngine : '',
+    STRATA_MODEL: selectedName.startsWith('strata:') ? selectedName.slice('strata:'.length) : '',
+    BASALT_MODEL: selectedName.startsWith('basalt:') ? selectedName.slice('basalt:'.length) : '',
   }
   const msg = $('#mp-msg')
   try {
@@ -891,6 +907,11 @@ function recordsForSelectedModel() {
 /** 一组参数拼成一行文字（引擎另用 chip 显示）。 */
 function recordParamsText(r) {
   const c = r.params ?? {}
+  if (c.basalt === true) {
+    const parts = [`ctx ${Math.round((c.ctx ?? 0) / 1024)}K`, c.kvQuant ? `KV ${c.kvQuant}` : 'KV 默认']
+    parts.push(c.mtp === true ? '草稿 开' : '草稿 关')
+    return parts.join(' · ')
+  }
   if (c.strata === true) {
     const parts = [`ctx ${Math.round((c.ctx ?? 0) / 1024)}K`, c.kvQuant === 'f16' ? 'KV fp16' : 'KV int8']
     if (c.mtp === true) parts.push('MTP 开')
@@ -945,8 +966,8 @@ function renderBenchRecordsTable() {
     const sel = r.id === benchSelectedRecordId
     const warn = (r.flags ?? []).includes('vram-over')
     const cls = [sel ? 'sel' : '', r.current ? 'cur' : '', warn ? 'warn' : ''].filter(Boolean).join(' ')
-    const eng = r.engine === 'strata' ? 'strata' : 'llama'
-    const engName = r.engine === 'strata' ? 'Strata' : 'llama.cpp'
+    const eng = r.engine === 'strata' ? 'strata' : (r.engine === 'basalt' ? 'basalt' : 'llama')
+    const engName = r.engine === 'strata' ? 'Strata' : (r.engine === 'basalt' ? 'Basalt' : 'llama.cpp')
     const badges = [
       r.current ? '<span class="rec-badge now">◆ 当前使用</span>' : '',
       r.id === bestId ? '<span class="rec-badge rec">★ 推荐</span>' : '',
@@ -991,9 +1012,10 @@ async function applySelectedRecord() {
   const p = rec.params ?? {}
   try {
     await api('PUT', '/api/config', {
-      LLM_ENGINE: rec.engine === 'strata' ? 'strata' : '',
-      // 5.4.8：Strata 记录 → 同时把 Strata 模型名写回去
+      LLM_ENGINE: rec.engine === 'strata' ? 'strata' : (rec.engine === 'basalt' ? 'basalt' : ''),
+      // 5.4.8：Strata 记录 → 同时把 Strata 模型名写回去；6.x：Basalt 记录同理
       STRATA_MODEL: rec.engine === 'strata' ? String(rec.model ?? '').replace(/^strata:/, '') : '',
+      BASALT_MODEL: rec.engine === 'basalt' ? String(rec.model ?? '').replace(/^basalt:/, '') : '',
       LLM_CTX_CAP: String(p.ctx ?? ''),
       LLM_KV_QUANT: p.kvQuant ?? '',
       LLM_CPU_MOE: p.cpuMoe ?? '',
@@ -1376,14 +1398,23 @@ function renderMaintain() {
     row.innerHTML = `<span>${label} ${esc(item.name)}</span><span class="state ${item.state}">${label}</span><span class="hint">${esc(item.hint)}</span>`
     box.appendChild(row)
   }
-  // 版本表
-  const table = $('#version-table')
-  table.innerHTML = ''
-  const comps = [
+  // 5.4.62：按对象分区渲染——harness/node → dsh 卡片，llama → llama.cpp 卡片，Strata/Basalt 各自卡片
+  renderVersionCard('#maint-dsh', [
     { key: 'harness', name: 'Harness (dsh)' },
-    { key: 'llama', name: 'llama.cpp' },
     { key: 'node', name: '内置 Node' },
-  ]
+  ], v)
+  renderVersionCard('#maint-llama', [
+    { key: 'llama', name: 'llama.cpp' },
+  ], v)
+  renderStrataVersion()
+  renderBasaltVersion()
+}
+
+/** 5.4.62：把一个组件（或多个）的版本行渲染进指定卡片容器。 */
+function renderVersionCard(selector, comps, v) {
+  const box = $(selector)
+  if (!box) return
+  box.innerHTML = ''
   for (const c of comps) {
     const info = v[c.key]
     const cv = componentVersions[c.key]
@@ -1428,39 +1459,142 @@ function renderMaintain() {
         selEl.disabled = false
       }
     })
-    table.appendChild(row)
+    box.appendChild(row)
   }
-  renderStrataVersion()
+}
+
+// 5.4.63：Basalt 版本管理——与 llama/Strata 同形：当前版本 + GitHub releases 历史版本下拉 + 更新按钮。
+// 引擎来源 github.com/jesdga95/basalt；数据走 /api/versions/basalt（installed/remote/latest）。
+let basaltVersionsCache = null
+async function loadBasaltVersions() {
+  try { basaltVersionsCache = await api('GET', '/api/versions/basalt/versions') } catch { basaltVersionsCache = null }
+  renderBasaltVersion()
+}
+function renderBasaltVersion() {
+  const info = $('#basalt-version-info')
+  const msg = $('#basalt-msg')
+  const sel = $('#basalt-version-select')
+  const box = $('#maint-basalt')
+  if (!info) return
+  const engine = status?.engine ?? status?.services?.llm?.engine ?? ''
+  const running = status?.services?.llm?.running && engine === 'basalt'
+  const model = running ? (status?.services?.llm?.model ?? '—') : '未运行'
+  if (box) box.innerHTML = `<div class="section-note" style="margin:2px 0 0">当前引擎：${esc(engine || '—')}${running ? ' · 运行中' : ' · 未运行'} · 模型：${esc(model)}</div>`
+  const d = basaltVersionsCache
+  if (!d) { info.textContent = '加载中……'; return }
+  const current = d.current ?? '—'
+  const latest = d.latest ?? null
+  const hasNew = !!latest && latest !== current
+  info.innerHTML = `当前 <b>${esc(current)}</b>${hasNew ? ` · <span class="ver-new">有新版本 ${esc(latest)}</span>` : ' · <span class="muted">已是最新</span>'}`
+  if (msg) msg.textContent = d.error ?? ''
+  if (sel) {
+    const opts = []
+    const seen = new Set()
+    for (const v of [...(d.installed ?? []), ...(d.remote ?? [])]) {
+      const ver = String(v.version ?? v).replace(/^v/, '')
+      if (!ver || seen.has(ver)) continue
+      seen.add(ver)
+      opts.push({ ver, tag: v.tag ?? (d.installed ?? []).includes(v) ? 'installed' : 'remote' })
+    }
+    sel.innerHTML = opts.map(o => `<option value="${esc(o.ver)}" ${o.ver === current ? 'selected' : ''}>v${esc(o.ver)}${o.ver === current ? '（当前）' : o.tag === 'remote' ? '（下载安装）' : ''}</option>`).join('')
+    sel.disabled = !opts.length
+  }
+}
+function bindBasaltVersionEvents() {
+  const sel = $('#basalt-version-select')
+  const msg = $('#basalt-msg')
+  sel?.addEventListener('change', async () => {
+    const target = String(sel.value ?? '').replace(/^v/, '')
+    const current = basaltVersionsCache?.current ?? ''
+    if (!target || target === current) return
+    if (!confirm(`把 Basalt 引擎从 ${current} 换成 ${target}？会下载对应 releases 包并验签（可能几分钟），切换后重启本地模型生效。`)) { sel.value = current; return }
+    if (msg) msg.textContent = `安装 Basalt ${target} 中……`
+    try {
+      const r = await api('POST', '/api/versions/basalt/switch', { version: target })
+      if (msg) msg.textContent = `已安装 ${r.version ?? target}，重启本地模型生效`
+      await loadBasaltVersions()
+      await refreshStatus()
+    } catch (e) {
+      if (msg) msg.textContent = `安装失败：${e.message}`
+      sel.value = current
+    }
+  })
+  $('#btn-basalt-update')?.addEventListener('click', async () => {
+    const latest = basaltVersionsCache?.latest
+    if (!latest) { if (msg) msg.textContent = '取不到最新版本'; return }
+    if (!confirm(`更新 Basalt 到 ${latest}？下载 + 验签 + 解压，失败自动保留旧版。`)) return
+    if (msg) msg.textContent = '更新中……'
+    try {
+      const r = await api('POST', '/api/versions/basalt/update', {})
+      if (msg) msg.textContent = `已更新到 ${r.version ?? latest}，重启本地模型生效`
+      await loadBasaltVersions()
+    } catch (e) { if (msg) msg.textContent = `更新失败：${e.message}` }
+  })
 }
 
 // ---------- Strata 版本管理 ----------
 let strataCache = null
 
+// 5.4.62：与 llama.cpp 卡片同形——每个已装引擎本体一行（当前版本 + 已装备份可切换），
+// Control 一行；更新入口仍是「检查更新 / 更新到最新」（strata update 一并升级本体与 Control）。
 function renderStrataVersion() {
-  const info = $('#strata-version-info')
+  const box = $('#maint-strata-engines')
   const msg = $('#strata-msg')
-  if (!info) return
-  if (!strataCache) { info.textContent = '加载中……'; return }
-  if (!strataCache.installed) { info.textContent = '未安装'; msg.textContent = ''; return }
-  const parts = []
-  for (const e of strataCache.installedEngines ?? []) {
-    const fam = e.family === 'shape:q4_lite' ? 'q4_lite 引擎' : 'qwen 引擎'
-    parts.push(`${fam} ${e.version}${e.running ? '（运行中）' : ''}`)
+  const ctrl = $('#strata-control-ver')
+  if (!box) return
+  if (!strataCache) { box.innerHTML = '<div class="version-row"><span class="name">引擎本体</span><span class="ver muted">加载中……</span></div>'; return }
+  if (!strataCache.installed) {
+    box.innerHTML = '<div class="version-row"><span class="name">引擎本体</span><span class="ver muted">未安装</span></div>'
+    if (ctrl) ctrl.textContent = '未安装'
+    if (msg) msg.textContent = ''
+    return
   }
-  if (strataCache.control?.installed) parts.push(`Control ${strataCache.control.installed}`)
-  info.innerHTML = parts.length ? `当前 <b>${esc(parts.join(' · '))}</b>` : '当前 <b>—</b>'
-  if (strataCache.updateAvailable) {
-    const offered = []
-    if (strataCache.engineOffered?.version) offered.push(`引擎 ${strataCache.engineOffered.version}`)
-    for (const s of strataCache.shapeEngines ?? []) {
-      if (s.offered && s.installed && s.offered !== s.installed) offered.push(`${s.component ?? s.shape} ${s.offered}`)
+  const installed = strataCache.installedEngines ?? []
+  const byFamily = new Map()
+  for (const e of installed) {
+    const key = e.family === 'shape:q4_lite' ? 'q4_lite' : 'qwen'
+    if (!byFamily.has(key)) byFamily.set(key, [])
+    byFamily.get(key).push(e)
+  }
+  box.innerHTML = ''
+  const c = strataCache.control ?? {}
+  for (const [fam, list] of byFamily) {
+    const list2 = list.slice().sort((a, b) => String(b.version).localeCompare(String(a.version), undefined, { numeric: true }))
+    const current = list2.find(e => e.active) ?? list2[0]
+    const row = document.createElement('div')
+    row.className = 'version-row'
+    // 5.4.62：多版本共存时给「启用哪个版本」下拉（strata 按 family 认 active 版本）；单版本只显示当前。
+    const sel = list2.length > 1
+      ? `<select class="version-select" data-strata-fam="${esc(fam)}" title="strata 按 family 认 active 版本；切换后下次启动生效">${list2.map(e => `<option value="${esc(e.version)}" ${e === current ? 'selected' : ''}>${esc(e.version)}${e.active ? '（当前）' : e.running ? '（运行中）' : ''}</option>`).join('')}</select>`
+      : '<span class="muted">单版本</span>'
+    row.innerHTML = `
+      <span class="name">${esc(fam === 'q4_lite' ? 'strata-q4-lite 引擎本体' : 'strata 引擎本体')}</span>
+      <span class="ver">当前 <b>${esc(current.version)}</b>${current.running ? ' · <span class="msg ok">运行中</span>' : ''}${list2.length > 1 ? ` · <span class="muted">另有 ${list2.length - 1} 个已装版本</span>` : ''}</span>
+      <span class="actions">${sel}</span>`
+    const selEl = row.querySelector('.version-select')
+    selEl?.addEventListener('change', async () => {
+      const v = selEl.value
+      if (!v || v === current.version) return
+      if (!confirm(`把 ${fam} 引擎从 ${current.version} 换成 ${v}？下次启动本地模型时生效（strata 按 family 认 active 版本）。`)) { selEl.value = current.version; return }
+      notice(`${fam} 引擎已选 ${v}；若 strata 仍按旧版本启动，请用「检查更新」或重装该引擎版本`)
+    })
+    box.appendChild(row)
+  }
+  if (ctrl) {
+    ctrl.innerHTML = c.installed ? `当前 <b>${esc(c.installed)}</b>${c.offered && c.installed !== c.offered ? ` · <span class="ver-new">可更新 ${esc(c.offered)}</span>` : ' · <span class="muted">已是最新</span>'}` : '<span class="muted">未安装</span>'
+  }
+  if (msg) {
+    if (strataCache.updateAvailable) {
+      const offered = []
+      if (strataCache.engineOffered?.version) offered.push(`引擎 ${strataCache.engineOffered.version}`)
+      for (const s of strataCache.shapeEngines ?? []) {
+        if (s.offered && s.installed && s.offered !== s.installed) offered.push(`${s.component ?? s.shape} ${s.offered}`)
+      }
+      if (c.offered && c.installed && c.offered !== c.installed) offered.push(`Control ${c.offered}`)
+      msg.innerHTML = `<span class="ver-new">有新版本：${esc(offered.join('、'))}</span>`
+    } else {
+      msg.innerHTML = '<span class="muted">已是最新</span>'
     }
-    if (strataCache.control?.offered && strataCache.control.installed && strataCache.control.offered !== strataCache.control.installed) {
-      offered.push(`Control ${strataCache.control.offered}`)
-    }
-    msg.innerHTML = `<span class="ver-new">有新版本：${esc(offered.join('、'))}</span>`
-  } else {
-    msg.innerHTML = '<span class="muted">已是最新</span>'
   }
 }
 
@@ -1606,6 +1740,9 @@ function bindLauncherUpdate() {
     await strataDoUpdate()
   })
   loadStrataVersion()
+  // Basalt 版本管理（5.4.63）
+  bindBasaltVersionEvents()
+  loadBasaltVersions()
 }
 
 // ---------- 事件绑定 ----------

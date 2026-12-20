@@ -388,6 +388,7 @@ select.theme-select, .version-select {
 .bench-table .eng-chip { display: inline-block; margin-right: 6px; padding: 0 6px; border-radius: var(--radius-xs); font-size: 11px; font-family: var(--mono); vertical-align: 1px; }
 .bench-table .eng-chip.llama { background: rgba(79, 140, 255, .13); color: var(--accent-2); border: 1px solid var(--accent-line); }
 .bench-table .eng-chip.strata { background: rgba(160, 120, 255, .14); color: #c3aeff; border: 1px solid rgba(160, 120, 255, .32); }
+.bench-table .eng-chip.basalt { background: rgba(255, 150, 70, .14); color: #ffb27a; border: 1px solid rgba(255, 150, 70, .32); }
 .bench-table .rec-badge { display: inline-block; margin-left: 6px; padding: 0 7px; border-radius: 99px; font-size: 11px; }
 .bench-table .rec-badge.now { background: var(--green-soft); color: var(--green); border: 1px solid rgba(63, 191, 111, .35); }
 .bench-table .rec-badge.rec { background: var(--yellow-soft); color: var(--yellow); border: 1px solid rgba(217, 168, 60, .35); }
@@ -512,3 +513,8 @@ select.theme-select, .version-select {
   border: 1px solid var(--line); background: var(--bg-2, rgba(255,255,255,.04));
   font-size: 13px; font-weight: 600; color: var(--fg-2);
 }
+
+/* 5.4.62：维护页按对象分区的卡片容器 */
+.maint-card { background: var(--bg2); border: 1px solid var(--border); border-radius: var(--radius-lg); box-shadow: var(--shadow); padding: 12px 14px; display: flex; flex-direction: column; gap: var(--gap-sm); }
+.maint-card .version-row { border: none; box-shadow: none; background: transparent; padding: 4px 0; }
+.maint-card-title { font-size: var(--fs-sm); font-weight: 600; color: var(--text-dim); display: flex; align-items: center; gap: 6px; }

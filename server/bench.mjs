@@ -34,6 +34,8 @@ import {
   killProcessTree, tcpPortBusy, isRouterMode, mtpFor, autoMoeLayers, portHolderPids,
   resolveCtx, effectiveCpuMoe, mtpEnabled, getTotalVramMiB, kvQuantFactor, strataLaunchTarget, strataRunConfig,
   STRATA_CMD, STRATA_HOME, STRATA_DATA,
+  basaltInstalled, basaltModelList, basaltModelId, basaltCtxFor, basaltKvFor, basaltNativeContext, basaltEnv,
+  BASALT_EXE, BASALT_HOME, BASALT_DATA, TASKKILL,
 } from './core.mjs'
 import * as services from './services.mjs'
 import * as gpu from './gpu.mjs'
@@ -414,6 +416,96 @@ engines.push({
   },
 })
 
+// ---------- Basalt 适配器（6.x）----------
+/** Basalt 模型引用 'basalt:<id>' → models\basalt 里的模型条目；找不到返回 null。 */
+function basaltRef(modelName) {
+  const s = String(modelName ?? '')
+  if (!s.startsWith('basalt:')) return null
+  const id = s.slice('basalt:'.length)
+  return basaltModelList().find(m => m.id === id || m.fileName === id) ?? null
+}
+
+/** 生成 bench 用的 Basalt 配置（纯函数，便于自测）：单模型、独立端口、API 别名统一为 'bench'。 */
+export function buildBasaltBenchConfig(modelName, params, port) {
+  const m = basaltRef(modelName)
+  if (!m) throw new Error(`认不出 Basalt 模型：${modelName}`)
+  const native = Number(basaltNativeContext(m.id)) || 1048576
+  const ctx = Math.max(2048, Math.min(Math.round(Number(params?.ctx) || 32768), native, 1048576))
+  const entry = { model: m.path.replace(/\\/g, '/'), alias: 'bench', gpu: 0, 'max-context': ctx }
+  const kv = String(params?.kvQuant ?? '').trim()
+  const kvUse = ['int8', 'fp16', 'fp8', 'nvfp4', 'k8v4', 'k8v5'].includes(kv) ? kv : basaltKvFor(m.id)
+  if (kvUse) entry.kv = kvUse
+  // 草稿：Basalt 默认开（Qwen4 用 DFlash 2/MTP）；基准/关草稿的组合明确传 spec=0
+  if (params?.mtp !== true) entry.spec = 0
+  return { version: 2, models: [entry], server: { host: '127.0.0.1', port: Number(port) || BENCH_PORT } }
+}
+
+engines.push({
+  id: 'basalt',
+  label: 'Basalt',
+  installed() { return basaltInstalled() },
+  supports(modelName) {
+    if (!String(modelName).startsWith('basalt:')) return { ok: false, reason: '不是 Basalt 模型（要用 basalt:<名称>）' }
+    return basaltRef(modelName) ? { ok: true } : { ok: false, reason: `models\\basalt 里找不到模型：${String(modelName).slice('basalt:'.length)}` }
+  },
+  async start(modelName, params, port) {
+    const P = Number(port) || BENCH_PORT
+    const config = buildBasaltBenchConfig(modelName, params, P)
+    mkdirSync(BENCH_DIR, { recursive: true })
+    const configFile = join(BENCH_DIR, `basalt-config-${P}.json`)
+    writeFileSync(configFile, JSON.stringify(config, null, 2) + '\n', 'utf8')
+    const logPath = join(DIRS.logs, 'bench-basalt.log')
+    const logFd = openSync(logPath, 'a')
+    writeSync(logFd, `\n===== ${new Date().toISOString()} ${JSON.stringify(config)}\n`)
+    for (const holder of portHolderPids(P)) await killProcessTree(holder).catch(() => {})
+    const freeBy = Date.now() + 30000
+    while (Date.now() < freeBy && await tcpPortBusy('127.0.0.1', P)) await sleep(1000)
+    const proc = spawn(BASALT_EXE, ['serve', '--config', configFile], {
+      cwd: BASALT_HOME, stdio: ['ignore', logFd, logFd], windowsHide: true, env: basaltEnv(),
+    })
+    const pid = proc.pid
+    const t0 = Date.now()
+    const deadline = Date.now() + 600000
+    while (Date.now() < deadline) {
+      if (proc.exitCode !== null) {
+        closeSync(logFd)
+        throw new Error(`Basalt bench 提前退出（exit ${proc.exitCode}），详见 logs\\bench-basalt.log`)
+      }
+      try {
+        const r = await fetch(`http://127.0.0.1:${P}/v1/models`, { signal: AbortSignal.timeout(2000) })
+        if (r.ok) {
+          const j = await r.json()
+          const rows = Array.isArray(j?.data) ? j.data : []
+          const row = rows.find(x => String(x?.id ?? '') === 'bench')
+          const st = row?.status !== null && typeof row?.status === 'object' ? row.status.value : row?.status
+          if (st === 'loaded' || row?.loaded === true) { closeSync(logFd); return { pid, loadMs: Date.now() - t0 } }
+          if (st === 'failed') {
+            closeSync(logFd)
+            try { spawnSync(TASKKILL, ['/PID', String(pid), '/T', '/F'], { windowsHide: true }) } catch { /* 收尾 */ }
+            throw new Error(`Basalt 校验失败：${row?.error?.message ?? row?.error ?? row?.reason ?? '未知原因'}（详见 logs\\bench-basalt.log）`)
+          }
+        }
+      } catch (e) {
+        if (/校验失败/.test(String(e?.message ?? ''))) throw e
+      }
+      await sleep(1500)
+    }
+    closeSync(logFd)
+    try { spawnSync(TASKKILL, ['/PID', String(pid), '/T', '/F'], { windowsHide: true }) } catch { /* 收尾 */ }
+    await killProcessTree(pid).catch(() => {})
+    for (const holder of portHolderPids(P)) await killProcessTree(holder).catch(() => {})
+    throw new Error('Basalt 启动超时（600s），详见 logs\\bench-basalt.log')
+  },
+  async stop(pid, port) {
+    const P = Number(port) || BENCH_PORT
+    try { spawnSync(TASKKILL, ['/PID', String(pid), '/T', '/F'], { windowsHide: true }) } catch { /* 落回通用杀树 */ }
+    await killProcessTree(pid).catch(() => {})
+    for (const holder of portHolderPids(P)) await killProcessTree(holder).catch(() => {})
+    const freeBy = Date.now() + 30000
+    while (Date.now() < freeBy && await tcpPortBusy('127.0.0.1', P)) await sleep(1000)
+  },
+})
+
 export function engineList() {
   return engines.map(e => ({ id: e.id, label: e.label, installed: e.installed() }))
 }
@@ -459,6 +551,12 @@ export function supportMatrix() {
     if (rows.some(r => r.name === name)) continue
     rows.push({ name, per: per(name, null), mtp: false })
   }
+  // 6.x：Basalt 模型（models\basalt\*.basalt）也并进来，名字带 basalt: 前缀。
+  for (const m of basaltModelList()) {
+    const name = `basalt:${m.id}`
+    if (rows.some(r => r.name === name)) continue
+    rows.push({ name, per: per(name, m.path), mtp: true })
+  }
   return rows
 }
 
@@ -493,6 +591,20 @@ function emit(type, data) { benchEvents.emit('event', { type, ...data, ts: Date.
 export function buildCombos(mode, modelName, engineId) {
   const isStrata = engineId === 'strata'
   if (mode === 'current') return [currentCombo(modelName, engineId)]
+  if (engineId === 'basalt') {
+    const m = basaltRef(modelName)
+    const native = Math.max(32768, Math.min(Number(basaltNativeContext(m?.id ?? '')) || 262144, 1048576))
+    const ladder = [...new Set([32768, 131072, 262144, 524288, 1048576].filter(c => c <= native).concat([native]))].sort((a, b) => a - b)
+    const kv = basaltKvFor(m?.id ?? modelName)
+    const out = ladder.map((ctx, i) => ({
+      basalt: true, ctx, kvQuant: kv, mtp: false, loadMode: '', cpuMoe: '', extraArgs: '',
+      longCheck: i === ladder.length - 1,
+      why: i === 0 ? '基线（最小上下文）' : '显存优先：抬上下文到上限',
+    }))
+    // 草稿对照：同 ctx 下开 DFlash 2 / MTP（Basalt 默认草稿策略）
+    out.push({ basalt: true, ctx: ladder[ladder.length - 1], kvQuant: kv, mtp: true, loadMode: '', cpuMoe: '', extraArgs: '', why: '最快：开草稿（DFlash 2 / MTP）' })
+    return out
+  }
   if (isStrata) {
     // 5.4.3：Strata 也按同一套逻辑（用户原话「strata也是同样的逻辑」）——查表 → 上下文档位 → MTP → 闭环。
     // 它的旋钮只有：ctx、KV(int8/f16)、MTP，没有 load-mode / 卸专家 / 逐层 KV 探测。
@@ -618,16 +730,20 @@ export function buildCombos(mode, modelName, engineId) {
  *  MTP 都从当前配置读，否则「实测值」测的不是生产在跑的东西。 */
 /** 5.4.7：把界面当下选择的参数拼成一条组合（「测试当前参数」用）。
  *  与 buildCombos 无关——不查表、不推导，用户选什么就测什么。 */
-export function customCombo(engineId, params = {}) {
+export function customCombo(engineId, params = {}, modelName = '') {
   const isStrata = engineId === 'strata'
-  const ctx = Math.max(2048, Math.min(Math.round(Number(params.ctx) || 32768), 1048576))
+  const isBasalt = engineId === 'basalt'
+  const bmId = String(modelName ?? '').replace(/^basalt:/, '')
+  const native = isBasalt ? (Number(basaltNativeContext(bmId)) || 1048576) : 1048576
+  const ctx = Math.max(2048, Math.min(Math.round(Number(params.ctx) || 32768), 1048576, native))
   const kv = String(params.kvQuant ?? '').trim()
   return {
     strata: isStrata,
+    basalt: isBasalt,
     ctx,
     loadMode: String(params.loadMode ?? '').trim(),
     // Strata 的 KV 只有 int8 口径（记录里统一记 q8_0），不认 f16/q5/q4
-    kvQuant: isStrata ? 'q8_0' : kv,
+    kvQuant: isStrata ? 'q8_0' : (isBasalt ? basaltKvFor(bmId) : kv),
     cpuMoe: String(params.cpuMoe ?? '').trim(),
     extraArgs: String(params.extraArgs ?? '').trim(),
     mtp: params.mtp === true,
@@ -640,6 +756,10 @@ function currentCombo(modelName, engineId) {
   if (engineId === 'strata') {
     // Strata 的旋钮只有 KV（int8/f16）与 MTP；ctx 沿用它的 128K 口径。
     return { strata: true, ctx: 131072, loadMode: '', kvQuant: 'q8_0', cpuMoe: '', extraArgs: '', mtp: mtpEnabled() }
+  }
+  if (engineId === 'basalt') {
+    const bmId = String(modelName).replace(/^basalt:/, '')
+    return { basalt: true, ctx: basaltCtxFor(bmId), loadMode: '', kvQuant: basaltKvFor(bmId), cpuMoe: '', extraArgs: '', mtp: mtpEnabled() }
   }
   const cfg = readConfig()
   const p = join(DIRS.models, modelName)
@@ -661,6 +781,12 @@ function currentCombo(modelName, engineId) {
 }
 
 export function comboLabel(c) {
+  if (c.basalt === true) {
+    const parts = [`ctx ${Math.round(c.ctx / 1024)}K`, c.kvQuant ? `KV ${c.kvQuant}` : 'KV 默认']
+    parts.push(c.mtp === true ? '草稿 开' : '草稿 关')
+    if (c.extraArgs) parts.push(c.extraArgs)
+    return parts.join(' · ')
+  }
   // Strata 没有 load-mode / 卸专家这些旋钮 → 只报它真正会变的：ctx、KV、MTP
   if (c.strata === true) {
     const parts = [`ctx ${Math.round(c.ctx / 1024)}K`, c.kvQuant === 'f16' ? 'KV fp16' : 'KV int8']
@@ -682,19 +808,24 @@ export function comboLabel(c) {
 async function runPrompt(combo, prompt, engineId, port) {
   const P = Number(port) || BENCH_PORT
   const strata = engineId === 'strata'
+  const basalt = engineId === 'basalt'
+  const openai = strata || basalt
   let last = null
   for (let attempt = 0; attempt < 2; attempt++) {
     const t0 = Date.now()
-    const body = strata
-      ? JSON.stringify({ messages: [{ role: 'user', content: prompt.text }], max_tokens: prompt.maxTokens, temperature: 0, cache_prompt: false })
+    const body = openai
+      ? JSON.stringify({
+          ...(basalt ? { model: 'bench', reasoning_effort: 'none' } : {}),
+          messages: [{ role: 'user', content: prompt.text }], max_tokens: prompt.maxTokens, temperature: 0, cache_prompt: false,
+        })
       : JSON.stringify({ prompt: prompt.text, n_predict: prompt.maxTokens, cache_prompt: false, temperature: 0 })
-    const r = await fetch(`http://127.0.0.1:${P}${strata ? '/v1/chat/completions' : '/completion'}`, {
+    const r = await fetch(`http://127.0.0.1:${P}${openai ? '/v1/chat/completions' : '/completion'}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body,
       signal: AbortSignal.timeout(600000),
     })
-    if (!r.ok) throw new Error(`${strata ? '/v1/chat/completions' : '/completion'} HTTP ${r.status}`)
+    if (!r.ok) throw new Error(`${openai ? '/v1/chat/completions' : '/completion'} HTTP ${r.status}`)
     const j = await r.json()
     last = {
       id: prompt.id,
@@ -739,10 +870,11 @@ async function runCombo(engine, modelName, combo, baseMem, baseVram, basePage, p
     if (combo.longCheck === true && combo.ctx >= LONG_PROMPT_TOKENS + 4096) {
       const text = buildLongPrompt(LONG_PROMPT_TOKENS)
       const t0 = Date.now()
-      const r = await fetch(`http://127.0.0.1:${port}${engine.id === 'strata' ? '/v1/chat/completions' : '/completion'}`, {
+      const openaiLong = engine.id === 'strata' || engine.id === 'basalt'
+      const r = await fetch(`http://127.0.0.1:${port}${openaiLong ? '/v1/chat/completions' : '/completion'}`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(engine.id === 'strata'
-          ? { messages: [{ role: 'user', content: text }], max_tokens: 96, temperature: 0, cache_prompt: false }
+        body: JSON.stringify(openaiLong
+          ? { ...(engine.id === 'basalt' ? { model: 'bench', reasoning_effort: 'none' } : {}), messages: [{ role: 'user', content: text }], max_tokens: 96, temperature: 0, cache_prompt: false }
           : { prompt: text, n_predict: 96, cache_prompt: false, temperature: 0 }),
         signal: AbortSignal.timeout(900000),
       })
@@ -824,7 +956,8 @@ export async function startBench(opts) {
   const modelName = String(opts.model ?? '')
   // 5.1.8：`strata:<id>` 是 Strata 自己数据目录里的模型，没有 models\ 下的文件路径
   const isStrataRef = modelName.startsWith('strata:')
-  const modelPath = isStrataRef ? null : join(DIRS.models, modelName)
+  const isBasaltRef = modelName.startsWith('basalt:')
+  const modelPath = (isStrataRef || isBasaltRef) ? null : join(DIRS.models, modelName)
   if (modelPath && !existsSync(modelPath)) throw new Error(`模型文件不存在：${modelName}`)
   const engine = engineById(opts.engine ?? 'llamacpp')
   if (!engine) throw new Error('未知推理引擎')
@@ -836,7 +969,7 @@ export async function startBench(opts) {
   // 5.4.7：'custom' = 按界面当下选择的参数只测一组（不查表、不推导、不改配置）
   const mode = opts.mode === 'current' ? 'current' : (opts.mode === 'custom' ? 'custom' : 'full')
   const combos = mode === 'custom'
-    ? [customCombo(engine.id, opts.params ?? {})]
+    ? [customCombo(engine.id, opts.params ?? {}, modelName)]
     : buildCombos(mode, modelName, engine.id)
   if (!combos.length) throw new Error('没有要测的参数组合')
 
@@ -887,7 +1020,7 @@ export async function startBench(opts) {
             const probeLocal = probeModel(join(DIRS.models, modelName))
             const nativeCtxLocal = Number(probeLocal?.native_context) || 1048576
             const fixLevel = Number(combo.fixLevel) || 0
-          if (fixLevel < 2 && r.vramPct !== null && (r.vramPct < 0.92 || r.vramPct > 0.98)) {
+          if (engine.id !== 'basalt' && fixLevel < 2 && r.vramPct !== null && (r.vramPct < 0.92 || r.vramPct > 0.98)) {
               const key = `${combo.cpuMoe}|${combo.mtp === true}|${combo.loadMode}`
               const pts = results
                 .filter(x => x.vramPeakMiB && x.params && `${x.params.cpuMoe}|${x.params.mtp === true}|${x.params.loadMode}` === key)

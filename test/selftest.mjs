@@ -729,6 +729,18 @@ ok(/memAvailableMiB < 2048/.test(benchSrc), '可用内存 < 2GB 立即停（内�
   ok(core.runningLlmRun() === null, 'pid 已死的启动记录作废（不当成在跑）')
   ok(core.effectiveCtx() === core.resolveCtx(), '没有运行记录 → 回落按配置计算')
   ok(/const ctx = effectiveCtx\(\)/.test(coreSrc), 'syncSettings 走 effectiveCtx（不再直接 resolveCtx）')
+  // 2026-12-20：用户指定的默认模型不能被启动器重置回 Auto
+  ok(typeof core.shouldSeedAutoDefault === 'function', '默认模型补种逻辑抽成可测函数')
+  ok(core.shouldSeedAutoDefault({ hasDefault: false, danglingLocal: false, firstProfileSync: true }) === true,
+    '首次接管 profile（还没有 llm-pi-ai）且缺默认模型 → 补 auto/auto')
+  ok(core.shouldSeedAutoDefault({ hasDefault: false, danglingLocal: false, firstProfileSync: false }) === false,
+    '已有 llm-pi-ai 却缺默认模型 → 视为用户选了内置默认，不补 auto（修「指定模型又被重置」）')
+  ok(core.shouldSeedAutoDefault({ hasDefault: true, danglingLocal: false, firstProfileSync: false }) === false,
+    '已有默认模型 → 不改')
+  ok(core.shouldSeedAutoDefault({ hasDefault: true, danglingLocal: true, firstProfileSync: false }) === true,
+    '默认模型指向已删除的本地模型 → 补 auto 兜底')
+  ok(/shouldSeedAutoDefault\(\{ hasDefault, danglingLocal, firstProfileSync \}\)/.test(coreSrc),
+    'syncSettings 用 shouldSeedAutoDefault 决定是否补 auto/auto')
   ok(/writeLlmRun\(\{/.test(svcSrc), 'startLlm 落盘实际启动参数')
   ok(/clearLlmRun\(\)/.test(svcSrc), '停止/退出时清掉运行记录')
   writeFileSync(runFile, '')
@@ -909,6 +921,42 @@ ok(/memAvailableMiB < 2048/.test(benchSrc), '可用内存 < 2GB 立即停（内�
     'restartDsh 默认 openBrowser=false（不再无差别开浏览器）')
   ok(!/openBrowser \?\? cfg\.OPEN_BROWSER/.test(svcSrc453),
     '无 `openBrowser ?? cfg.OPEN_BROWSER`（旧写法会把 restart 默认设为 true）')
+
+// ---------- 15. 6.x Basalt 引擎接入 ----------
+{
+  const coreB = await import(pathToFileURL(join(here, '..', 'server', 'core.mjs')).href)
+  const svcB = readFileSync(join(here, '..', 'server', 'services.mjs'), 'utf8')
+  const benchB = readFileSync(join(here, '..', 'server', 'bench.mjs'), 'utf8')
+  const guiB = readFileSync(join(here, '..', 'gui', 'app.js'), 'utf8')
+  ok(typeof coreB.basaltInstalled === 'function' && typeof coreB.basaltConfig === 'function', 'Basalt 引擎辅助函数已导出')
+  ok(coreB.basaltNativeContext('Qwen4-35B-A3B-abliterated-NVFP4') === 1048576, 'Basalt：Qwen4 原生上下文上限 1M')
+  ok(coreB.basaltNativeContext('Huihui-Qwen3.8-27B-abliterated-NVFP4') === 262144, 'Basalt：Qwen3.8-27B 上限 256K')
+  ok(coreB.basaltKvFor('Huihui-Qwen3.8-27B-abliterated') === 'int8' && coreB.basaltKvFor('Gemma-4-31B') === '',
+    'Basalt KV：支持 int8 的族用 int8，其余留给模型默认')
+  ok(coreB.basaltVisionMode('Qwen4-35B-A3B') === 'dynamic' && coreB.basaltVisionMode('ERNIE-5.5-Flash') === '',
+    'Basalt 视觉：支持族 dynamic，ERNIE 不算')
+  ok(/if \(llmEngine\(\) === 'basalt'\) return startLlmBasalt\(cfg\)/.test(svcB), 'startLlm 按 LLM_ENGINE=basalt 走 Basalt 启动')
+  ok(/TASKKILL, \['\/PID', String\(pid\), '\/T', '\/F'\]/.test(svcB), 'Basalt 停止走整棵进程树 taskkill（防 python 服务成孤儿）')
+  ok(/local-basalt/.test(svcB) || /local-basalt/.test(readFileSync(join(here, '..', 'server', 'core.mjs'), 'utf8')), 'Harness 里挂了 local-basalt provider')
+  ok(/engineId === 'basalt'/.test(benchB) && /id: 'basalt'/.test(benchB), 'bench 有 Basalt 适配器')
+  ok(/s\.startsWith\('basalt:'\)/.test(guiB), 'GUI 识别 basalt: 模型引用')
+
+  // 临时放一个假 .basalt 文件验证配置生成（不启动引擎）
+  const bdir = join(FIXTURE, 'models', 'basalt')
+  mkdirSync(bdir, { recursive: true })
+  const bname = 'Fake-Qwen4-35B-A3B-Test.basalt'
+  writeFileSync(join(bdir, bname), 'x')
+  await api('PUT', '/api/config', { LLM_ENGINE: 'basalt', BASALT_MODEL: 'Fake-Qwen4-35B-A3B-Test', LLM_CTX: 'auto', LLM_CTX_CAP: '1048576' })
+  ok(coreB.basaltInstalled() === false, 'fixture 里没有 Basalt 引擎 → 不误报已安装')
+  ok(coreB.basaltModelList().some(m => m.id === 'Fake-Qwen4-35B-A3B-Test'), 'basaltModelList 能发现 models\\basalt\\*.basalt')
+  const bc = coreB.basaltConfig()
+  ok(bc.version === 2 && bc.models?.[0]?.alias === 'Fake-Qwen4-35B-A3B-Test' && bc.models[0]['max-context'] === 1048576,
+    'basaltConfig：version 2，当前模型排第一，max-context 按模型族上限 1M')
+  ok(bc.server?.port === 3998 && bc.server?.host === '127.0.0.1', 'basaltConfig：server 端口/地址跟 launcher.env 一致')
+  ok(coreB.resolveCtx() === 1048576, 'LLM_ENGINE=basalt 时 resolveCtx 用模型族上限')
+  rmSync(join(bdir, bname), { force: true })
+  await api('PUT', '/api/config', { LLM_ENGINE: '', BASALT_MODEL: '' })
+}
 console.log(`\n结果：${passed} 通过 / ${failed} 失败`)
 step(`RESULT ${passed} passed / ${failed} failed`)
 process.exit(failed === 0 ? 0 : 1)

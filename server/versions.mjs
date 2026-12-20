@@ -6,6 +6,7 @@ import { EventEmitter } from 'node:events'
 import { existsSync, readFileSync, writeFileSync, renameSync, rmSync, mkdirSync, readdirSync, statSync, openSync, readSync, closeSync } from 'node:fs'
 import { join } from 'node:path'
 import { DIRS, ROOT, run, nodeExe, npmCli, backupDirs, logPath, readConfig, STRATA_CMD, STRATA_HOME, strataInstalled } from './core.mjs'
+import { BASALT_HOME, BASALT_EXE, basaltInstalled } from './core.mjs'
 import { downloadTo, rankRoutes } from './downloads.mjs'
 import { extractZip } from './zip-utils.mjs'
 import { stopDsh, stopLlm, dshStatus, llmStatus } from './services.mjs'
@@ -153,6 +154,40 @@ async function latestNodeVersion() {
   return versions[versions.length - 1]
 }
 
+// ---------- Basalt（5.4.63：引擎版本管理，源 github.com/jesdga95/basalt） ----------
+
+/** 当前 Basalt 引擎版本：读 bin\basalt.exe --version（vX.Y.Z）。 */
+function currentBasaltVersion() {
+  if (!basaltInstalled()) return '未安装'
+  try {
+    const r = run(BASALT_EXE, ['--version'])
+    const m = String(r.stdout ?? r.stderr ?? '').match(/v?\d+\.\d+\.\d+/)
+    return m ? m[0] : '未安装'
+  } catch { return '未安装' }
+}
+
+/** Basalt 的 Windows x64 发布资产：basalt-v<ver>-windows-x64.zip。 */
+function pickBasaltAsset(assets) {
+  for (const asset of assets ?? []) {
+    if (/^basalt-v[\d.]+-windows-x64\.zip$/i.test(asset.name)) {
+      return { asset: asset.name, size: asset.size ?? null, url: asset.browser_download_url }
+    }
+  }
+  return null
+}
+
+/** Basalt 的 GitHub releases（新→旧），带 windows-x64 资产的才收。 */
+async function basaltReleases() {
+  const releases = await jsonFetch('https://api.github.com/repos/jesdga95/basalt/releases?per_page=20')
+  const out = []
+  for (const release of releases) {
+    const hit = pickBasaltAsset(release.assets)
+    if (hit) out.push({ version: String(release.tag_name ?? '').replace(/^v/, ''), tag: release.tag_name, asset: hit.asset, size: hit.size, url: hit.url, mirrors: [hit.url] })
+  }
+  out.sort((a, b) => compareVersions(b.version, a.version))
+  return out
+}
+
 // ---------- 远程历史版本（切换版本用：现下现装，不再依赖本地备份） ----------
 
 const remoteCache = { at: 0, data: {} }
@@ -195,6 +230,9 @@ export async function remoteVersions(component, { refresh = false } = {}) {
       .sort((a, b) => compareVersions(b.replace(/^v/, ''), a.replace(/^v/, '')))
       .slice(0, 40)
       .map(version => ({ version }))
+  } else if (component === 'basalt') {
+    const rels = await basaltReleases()
+    data = rels.map(r => ({ version: r.version, asset: r.asset, size: r.size, url: r.url }))
   } else {
     throw new Error(`未知组件：${component}`)
   }
@@ -240,10 +278,17 @@ export function versionSummary() {
     checkedAt: latestCache.node?.checkedAt ?? null,
     backups: backupDirs(ROOT).filter(n => n.startsWith('runtime-backup-')),
   }
+  const basalt = {
+    current: currentBasaltVersion(),
+    latest: latestCache.basalt?.version ?? null,
+    checkedAt: latestCache.basalt?.checkedAt ?? null,
+    backups: [],
+  }
   return {
     harness: { ...harness, updateAvailable: hasNewer(harness.current, harness.latest) },
     llama: { ...llama, updateAvailable: hasNewer(llama.current, llama.latest) },
     node: { ...node, updateAvailable: hasNewer(node.current, node.latest) },
+    basalt: { ...basalt, updateAvailable: hasNewer(basalt.current, basalt.latest) },
   }
 }
 
@@ -263,6 +308,12 @@ export async function checkUpdate(component) {
     const latest = { version: await latestNodeVersion() }
     latestCache.node = { ...latest, checkedAt: now }
     return { current: currentNodeVersion(), ...latest }
+  }
+  if (component === 'basalt') {
+    const rels = await basaltReleases()
+    const latest = rels[0] ?? null
+    latestCache.basalt = latest ? { version: latest.version, checkedAt: now } : { version: null, checkedAt: now }
+    return { current: currentBasaltVersion(), latest: latest?.version ?? null }
   }
   if (component === 'launcher') {
     const { checkLauncherUpdate } = await import('./launcher-update.mjs')
@@ -641,6 +692,13 @@ export async function updateComponent(component) {
     if (component === 'harness') return await updateHarness()
     if (component === 'llama') return await updateLlama()
     if (component === 'node') return await updateNode()
+    if (component === 'basalt') {
+      const rels = await basaltReleases()
+      const latest = rels[0]
+      if (!latest) throw new Error('GitHub 上没有 Basalt 的 Windows 发布')
+      if (latest.version === currentBasaltVersion()) { emit('basalt', `当前 ${latest.version} 已是最新`, 'done'); return { alreadyLatest: true, version: latest.version } }
+      return await installRemoteVersion('basalt', latest.version)
+    }
     if (component === 'launcher') {
       const { updateLauncher } = await import('./launcher-update.mjs')
       return await updateLauncher()
@@ -666,6 +724,16 @@ export async function rollbackComponent(component) {
     const backup = rollbackDir('llm', 'llm-backup-')
     return { restored: backup }
   }
+  if (component === 'basalt') {
+    // Basalt 没有本地备份目录约定：把最近一次 basalt-rollback-old-* 换回去
+    const olds = backupDirs(ROOT).filter(n => n.startsWith('basalt-rollback-old-')).sort()
+    if (olds.length === 0) throw new Error('没有可回滚的旧版本')
+    const backup = olds[olds.length - 1]
+    const target = BASALT_HOME
+    if (existsSync(target)) renameSync(target, join(ROOT, `basalt-rollback-new-${Date.now()}`))
+    renameSync(join(ROOT, backup), target)
+    return { restored: backup }
+  }
   if (component === 'node') {
     const backups = backupDirs(ROOT).filter(n => n.startsWith('runtime-backup-'))
     if (backups.length === 0) throw new Error('没有可回滚的备份')
@@ -689,6 +757,7 @@ const COMPONENT_NOTES = {
   llama: { label: 'llama.cpp 版本说明', url: 'https://github.com/ggml-org/llama.cpp/releases' },
   node: { label: 'Node.js 版本说明', url: 'https://nodejs.org/en/blog/release' },
   strata: { label: 'Strata 发布页', url: 'https://github.com/Niko1221/Strata/releases' },
+  basalt: { label: 'Basalt 发布页', url: 'https://github.com/jesdga95/basalt/releases' },
 }
 
 /** 某组件的版本说明入口（release 页 / 包页）。 */
@@ -705,15 +774,18 @@ export async function listComponentVersions(component) {
   if (component === 'harness') { prefix = 'harness-backup-'; current = s.harness.current }
   else if (component === 'llama') { prefix = 'llm-backup-'; current = s.llama.current }
   else if (component === 'node') { prefix = 'runtime-backup-'; current = s.node.current }
+  else if (component === 'basalt') { prefix = 'basalt-backup-'; current = s.basalt.current }
   else throw new Error(`未知组件：${component}`)
   const seen = new Set()
   const options = []
+  const normVer = v => String(v ?? '').replace(/^v/, '')
   if (current && current !== '未安装') {
-    options.push({ version: current, isCurrent: true })
-    seen.add(current)
+    const cv = normVer(current)
+    options.push({ version: cv, isCurrent: true })
+    seen.add(cv)
   }
   for (const name of backupDirs(ROOT).filter(n => n.startsWith(prefix))) {
-    const version = name.slice(prefix.length)
+    const version = normVer(name.slice(prefix.length))
     if (seen.has(version)) continue
     seen.add(version)
     options.push({ version, isCurrent: false, local: true })
@@ -724,7 +796,7 @@ export async function listComponentVersions(component) {
     const remote = await remoteVersions(component)
     latest = remote[0]?.version ?? null
     for (const item of remote) {
-      const version = String(item.version ?? '').trim()
+      const version = normVer(item.version)
       if (!version || seen.has(version)) continue
       seen.add(version)
       options.push({ version, isCurrent: false, remote: true })
@@ -732,7 +804,7 @@ export async function listComponentVersions(component) {
   } catch (error) {
     remoteError = error?.message ?? String(error)
   }
-  return { current, options, latest, remoteError }
+  return { current: normVer(current), options, latest: normVer(latest), remoteError }
 }
 
 function switchToBackup(dirName, backupName) {
@@ -753,6 +825,7 @@ export async function switchComponentVersion(component, version) {
   const localName = component === 'harness' ? `harness-backup-${v}`
     : component === 'llama' ? `llm-backup-${v}`
     : component === 'node' ? `runtime-backup-${v}`
+    : component === 'basalt' ? `basalt-backup-${v}`
     : null
   if (!localName) throw new Error(`该组件不支持版本切换：${component}`)
   if (existsSync(join(ROOT, localName))) {
@@ -763,6 +836,13 @@ export async function switchComponentVersion(component, version) {
     if (component === 'llama') {
       if ((await llmStatus()).running) await stopLlm()
       return { restored: switchToBackup('llm', localName) }
+    }
+    if (component === 'basalt') {
+      if ((await llmStatus()).running) await stopLlm()
+      const target = BASALT_HOME
+      if (existsSync(target)) renameSync(target, join(ROOT, `basalt-rollback-old-${Date.now()}`))
+      renameSync(join(ROOT, localName), target)
+      return { restored: localName, version: v }
     }
     const runtimeDir = DIRS.runtimeNode
     if (existsSync(runtimeDir)) renameSync(runtimeDir, join(ROOT, `runtime-rollback-old-${Date.now()}`))
@@ -808,6 +888,36 @@ async function installRemoteVersion(component, version) {
       emit('llama', '替换旧构建……')
       swapNoBackup('llm', staging)
       emit('llama', `已切换到 ${version}`, 'done')
+      return { restored: version, version }
+    }
+    if (component === 'basalt') {
+      if (version === currentBasaltVersion()) throw new Error('已经是当前版本')
+      const hit = (await remoteVersions('basalt')).find(x => x.version === version)
+      if (!hit) throw new Error(`GitHub 上找不到 ${version} 的 Windows 构建`)
+      if ((await llmStatus()).running) { emit('basalt', '正在停止本地大模型……'); await stopLlm() }
+      emit('basalt', `下载 ${version}（${hit.asset}）……`)
+      const zip = await downloadLlamaZip({ tag: version, asset: hit.asset, size: hit.size ?? null, url: hit.url, mirrors: [hit.url] })
+      const staging = join(ROOT, 'basalt-update')
+      rmSync(staging, { recursive: true, force: true })
+      mkdirSync(staging, { recursive: true })
+      emit('basalt', '解压中……')
+      extractZip(zip, staging, { onEntry: rel => emit('basalt', `解压 ${rel}`) })
+      // 解压出来可能是 basalt/ 一层目录或散落文件：找到含 bin\basalt.exe 的那层当根
+      let rootDir = staging
+      if (!existsSync(join(staging, 'bin', 'basalt.exe'))) {
+        for (const name of readdirSync(staging)) {
+          const sub = join(staging, name)
+          try { if (statSync(sub).isDirectory() && existsSync(join(sub, 'bin', 'basalt.exe'))) { rootDir = sub; break } } catch { /* 忽略 */ }
+        }
+      }
+      const verify = run(join(rootDir, 'bin', 'basalt.exe'), ['--version'], { cwd: rootDir })
+      if (!verify.ok) throw new Error(`basalt 验证失败：${String(verify.stderr ?? verify.stdout ?? '').slice(0, 200)}`)
+      emit('basalt', `验证通过：${String(verify.stdout ?? '').trim()}`)
+      emit('basalt', '替换旧引擎……')
+      const target = BASALT_HOME
+      if (existsSync(target)) renameSync(target, join(ROOT, `basalt-rollback-old-${Date.now()}`))
+      renameSync(rootDir, target)
+      emit('basalt', `已切换到 ${version}，重启本地模型生效`, 'done')
       return { restored: version, version }
     }
     if (component === 'node') {

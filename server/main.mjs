@@ -26,6 +26,7 @@ import {
   bumpAutoMoeOverride, autoMoeLayers, moePerLayerMiB,
   isRouterMode,
   llmEngine, strataInstalled, strataModelList, actualLlmParams, ensureBskDaemon,
+  basaltInstalled, basaltModelList, basaltModelId, basaltCtxFor, BASALT_DIR,
 } from './core.mjs'
 import * as services from './services.mjs'
 import * as gpu from './gpu.mjs'
@@ -237,8 +238,12 @@ route('GET', /^\/api\/status$/, async (req, res) => {
     vramEstimate,
     routerModels,
     models: listModels(),
-    // 5.1.9：推理引擎（llama.cpp / strata）与 Strata 已装模型，给模型页的引擎下拉用
-    engine: { current: llmEngine(), strataInstalled: strataInstalled(), strataModels: strataModelList().filter(m => m.state === 'present') },
+    // 5.1.9：推理引擎（llama.cpp / strata / basalt）与各引擎已装模型，给模型页的引擎下拉用
+    engine: {
+      current: llmEngine(),
+      strataInstalled: strataInstalled(), strataModels: strataModelList().filter(m => m.state === 'present'),
+      basaltInstalled: basaltInstalled(), basaltModels: basaltModelList(),
+    },
     versions: { launcher: LAUNCHER_VERSION, ...versions.versionSummary() },
     ports: {
       llm: await tcpPortBusy(cfg.LLM_HOST, Number(cfg.LLM_PORT)),
@@ -418,12 +423,15 @@ route('POST', /^\/api\/models\/import$/, async (req, res) => {
   try {
     const body = await readBody(req)
     const source = String(body.path ?? '')
-    if (!source || !/\.gguf$/i.test(source)) throw new Error('请提供 .gguf 文件路径')
+    if (!source || !/\.(gguf|basalt)$/i.test(source)) throw new Error('请提供 .gguf 或 .basalt 文件路径')
     if (!existsSync(source)) throw new Error(`文件不存在：${source}`)
     const name = basename(source)
-    const dest = join(DIRS.models, name)
+    // 6.x：.basalt 是 Basalt 专用单文件模型包，放 models\basalt\（与 GGUF 分开，避免被 llama router 当 GGUF 扫描）
+    const isBasalt = /\.basalt$/i.test(name)
+    const destDir = isBasalt ? BASALT_DIR : DIRS.models
+    const dest = join(destDir, name)
     if (existsSync(dest)) throw new Error('同名模型已存在')
-    mkdirSync(DIRS.models, { recursive: true })
+    mkdirSync(destDir, { recursive: true })
     copyFileSync(source, dest)
     sendJson(res, 200, { name, size: statSync(dest).size })
   } catch (error) { sendError(res, 400, error.message) }
@@ -436,7 +444,8 @@ route('POST', /^\/api\/models\/import$/, async (req, res) => {
 // 改由端口健康判据（llmStatus）告诉 actualLlmParams 它其实在跑。
 route('GET', /^\/api\/llm\/actual$/, async (req, res) => {
   const llm = await services.llmStatus()
-  sendJson(res, 200, actualLlmParams(llm.engine === 'strata' && llm.health === true))
+  // Strata 的 launch 会自退、Basalt 的 pid 判活也可能在交接后失效 → 健康检查通过时都按「在跑」认 lastLlmRun
+  sendJson(res, 200, actualLlmParams((llm.engine === 'strata' || llm.engine === 'basalt') && llm.health === true))
 })
 route('GET', /^\/api\/llm\/router\/models$/, async (req, res) => {
   try { sendJson(res, 200, { models: await services.routerModels() }) } catch (error) { sendError(res, 502, error.message) }
@@ -597,7 +606,7 @@ route('GET', /^\/api\/autotune$/, async (req, res) => {
       freeRamMiB: rm.ram.availableMiB ?? 0,
       cap: Number(cfg.LLM_CTX_CAP) || 1048576,
       history: hist,
-      elasticKv: String(cfg.LLM_ENGINE || '').trim() === 'strata',
+      elasticKv: ['strata', 'basalt'].includes(String(cfg.LLM_ENGINE || '').trim().toLowerCase()),
     })
     sendJson(res, 200, { ok: true, model, running: st?.running === true, currentCtx: st?.ctx ?? null, plan, history: hist, thresholds: { minCtx: 131072, minTps: 70, vramPct: 95 } })
   } catch (e) { sendError(res, 500, e.message) }
@@ -606,13 +615,13 @@ route('GET', /^\/api\/versions$/, (req, res) => sendJson(res, 200, versions.vers
 route('GET', /^\/api\/versions\/strata$/, async (req, res) => {
   try { sendJson(res, 200, await versions.strataVersionInfo()) } catch (error) { sendError(res, 502, error.message) }
 })
-route('POST', /^\/api\/update\/(harness|llama|node|launcher|strata)\/check$/, async (req, res, m) => {
+route('POST', /^\/api\/update\/(harness|llama|node|launcher|strata|basalt)\/check$/, async (req, res, m) => {
   try {
     if (m[1] === 'strata') return sendJson(res, 200, await versions.strataVersionInfo())
     sendJson(res, 200, await versions.checkUpdate(m[1]))
   } catch (error) { sendError(res, 502, error.message) }
 })
-route('POST', /^\/api\/update\/(harness|llama|node|launcher|strata)\/update$/, async (req, res, m) => {
+route('POST', /^\/api\/update\/(harness|llama|node|launcher|strata|basalt)\/update$/, async (req, res, m) => {
   // 更新可能耗时数分钟：立即返回 202，异步执行，进度与结果走 SSE。
   if (versions.isUpdateRunning()) return sendError(res, 409, '已有更新任务进行中，请稍候。')
   sendJson(res, 202, { started: true })
@@ -624,13 +633,13 @@ route('POST', /^\/api\/update\/(harness|llama|node|launcher|strata)\/update$/, a
 route('POST', /^\/api\/update\/(harness|llama|node|launcher)\/rollback$/, async (req, res, m) => {
   try { sendJson(res, 200, await versions.rollbackComponent(m[1])) } catch (error) { sendError(res, 500, error.message) }
 })
-route('GET', /^\/api\/versions\/(harness|llama|node)\/versions$/, async (req, res, m) => {
+route('GET', /^\/api\/versions\/(harness|llama|node|basalt)\/versions$/, async (req, res, m) => {
   try {
     const v = await versions.listComponentVersions(m[1])
     sendJson(res, 200, { ...v, notes: versions.componentNotes(m[1]) })
   } catch (error) { sendError(res, 400, error.message) }
 })
-route('POST', /^\/api\/versions\/(harness|llama|node)\/switch$/, async (req, res, m) => {
+route('POST', /^\/api\/versions\/(harness|llama|node|basalt)\/switch$/, async (req, res, m) => {
   try {
     const body = await readBody(req)
     sendJson(res, 200, await versions.switchComponentVersion(m[1], body.version))
@@ -943,8 +952,17 @@ async function consumeResumeIntent(restarted = false) {
     } catch (error) {
       lastError = error.message
       if (/not-found/i.test(error.message)) {
-        console.warn(`[launcher] 重启续跑失败（会话已不存在）: ${error.message}`)
-        return
+        // 5.4.64：指定的会话 id 在 dsh 里查不到时，不再直接放弃——
+        // 回落到「最近修改的会话」重试（用户体感：重启后续跑消息没发出去、要自己发消息才活）。
+        console.warn(`[launcher] 重启续跑：会话 ${intent.sessionId} 不存在，回落最近会话重试: ${error.message}`)
+        const latest = sessions.listSessions()[0]
+        if (latest?.id && latest.id !== intent.sessionId) {
+          intent = { sessionId: latest.id, text }
+          console.log(`[launcher] 重启续跑回落到 ${latest.id}`)
+        } else {
+          console.warn(`[launcher] 重启续跑失败（无可用会话）: ${error.message}`)
+          return
+        }
       }
     }
     await sleep(3000)

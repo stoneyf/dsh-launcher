@@ -1,5 +1,7 @@
-{
-    "version":  "5.4.57",
-    "notes":  "v5.4.57：修模型参数测试（bench）——Strata 启动不再写死 --ple q4（Q4 表已删、换用 Q8_0 后旧逻辑会缺表），改为跟随该模型当前在用的 PLE 表（运行配置 args + user_args 里最后一个 --ple-gguf，读不到退回 STRATA_PLE）；GGUF 构建（ud-*/gsq-*/自定义 gguf）不再传 --ple。参数测试已实测：--ple q8，ctx 128K / KV int8 / MTP 开 → 解码 199 t/s、预填充 3616 t/s、显存 28647 MiB（87.9%）。自测 241/0。",
-    "url":  "https://github.com/stoneyf/dsh-launcher/releases/download/v5.4.57/launcher-v5.4.57.zip"
+﻿{
+  "name": "dsh-launcher",
+  "version": "5.4.64",
+  "description": "DSH 启动器：一键管理 dsh Harness（本地大模型 + 云端模型 + 网页 GUI + 模型下载）",
+  "homepage": "https://github.com/stoneyf/dsh-launcher",
+  "download": "https://github.com/stoneyf/dsh-launcher/releases/latest"
 }

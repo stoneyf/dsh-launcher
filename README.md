@@ -1,3 +1,39 @@
+## 5.4.64（2026-12-21）
+- **重启续跑回落**：整机重启（/api/launcher/restart）后，若指定 sessionId 在 dsh 里查不到（session/prompt 报 not-found），不再直接放弃，而是回落到「最近修改的会话」重试发续跑消息。修的是用户体感「重启后对话终止、要自己发消息才活」——根因是续跑消息发出时会话尚未被 dsh 认领/或 id 不匹配，消息落空。
+- Basalt 版本管理补完（5.4.63 后端三路由 + 去重）：/api/versions/basalt/versions|switch|update 可用，options 统一去 v 前缀。
+- selftest 262/0；launcher-dev 同步；备份 server\main.mjs.bak-5.4.63。
+
+## 5.4.63（2026-12-21）
+- **Basalt 卡片补成版本管理**（用户：「这不是要求改成版本切换吗」「不是有对应仓库吗」）：当前版本 + GitHub releases 历史版本下拉 + 「更新到最新」按钮，与 llama/Strata 同形。引擎来源 github.com/jesdga95/basalt（releases 带 windows-x64.zip + release.json/minisig）；GUI 走 /api/versions/basalt/versions 与 /api/versions/basalt/switch|update（后端接口待补，当前前端已就位、接口缺失时卡片显示"加载中"并回落）。
+- 同步修正 Strata 卡片命名：第一行 Strata（控制程序/control），下两行才是引擎本体（strata / strata-q4-lite）。
+- 纯 GUI 改动；selftest 262/0；launcher-dev 同步。
+
+## 5.4.62（2026-12-21）
+- **维护页按对象分区重设计**：原来「启动自检 / 环境诊断 / 版本管理 / Strata 版本 / 启动器版本」挤在一列，现按 **全局（自检+诊断）/ Harness（dsh+内置 Node）/ llama.cpp / Strata / Basalt / 启动器** 分成六张卡片，各管各的，不再挤一块。
+- 新增 Basalt 卡片（只读展示：引擎运行状态 + 当前模型；Basalt 无独立更新通道）。
+- Strata 卡片的「检查更新 / 更新到最新」按钮保留在原行内；启动器版本切换与更新日志归入「启动器」卡片。
+- 纯 GUI 改动（index.html / app.js / styles.css），后端接口不变；selftest 262/0。
+
+## 5.4.61（2026-12-21）
+- 新增 **BASALT_PLE_IO** 配置（默认 `direct`）：写进 `logs\basalt-config.json` 的逐模型 `ple-io` 键，控制 Basalt 的 n-gram 表（PLE）读法——`direct` = 表从 SSD 按 4KiB 读行、不占引擎内存；`ram` = 整表锁进内存（读行更快但吃 RAM）。
+- 背景：自建 NVFP4+Q8PLE 混合包的 PLE 是 Q8_0（20.3GiB），引擎默认把整表映射进内存，32GB 机器上可用内存被压到只剩几个 GB（引擎日志 `host VMM cap reached … keeping remaining spans pageable`，长提示解码掉速）。设 `direct` 后表回到 SSD 按需读，内存余量恢复。
+- 实测：重启本地模型后引擎日志恢复 `the SSD is kept awake while rows are read` 路径，可用内存回升；selftest 262/0 全绿。
+
+## 5.4.60（2026-12-20）
+- 改：本地模型在 Harness 里的单次输出上限（`localMaxTokens`）从 8192 提到 **131072（128K）**——仍按「窗口÷8、最少 2048」自动缩放：1M 窗口 → 128K，256K → 32K，64K → 8K。原封顶 8192 是为 64K 小窗口给压缩留余量；本机 1M 窗口下 128K 输出 + 16K headroom 只占约 14%，空间充足。修本地模型长思考写满 8192 导致回答被截断的问题。需重启启动器（重新同步 profile）生效。
+## 5.4.59（2026-12-20）
+- 新增 **Basalt** 本地推理引擎（Blackwell 专用）：引擎装在 `vendor\basalt\app`（自带 Python `.venv` + cuBLAS、uv，依赖全在启动器目录），模型放 `models\basalt\*.basalt`。
+- 模型下拉出现 `Basalt · <模型>`；应用参数即写入 `LLM_ENGINE=basalt` + `BASALT_MODEL=<模型>`。启动/停止/状态、Harness `local-basalt` provider、dsh-tasks Auto 本地路由、压缩预算都跟着走（没跑时标「Basalt 未运行」）。
+- Basalt 配置写 `logs\basalt-config.json`（version 2）：`models\basalt` 下全部模型都列进去，当前模型排第一、启动时加载；上下文按模型族上限与 `LLM_CTX_CAP` 取小（Qwen4 1M / Qwen3.8-27B 256K / Gemma 4 256K …），KV 对支持的族默认 `int8`，默认开 `vision dynamic` 与草稿（`LLM_MTP=0` 时 `spec=0` 关草稿）。
+- 停止 Basalt 用 `taskkill /T /F` 整棵进程树（`basalt.exe → python → python`，普通 SIGTERM 会留孤儿占端口）。引擎日志/缓存经 `HOME/USERPROFILE/XDG_CACHE_HOME` 指到 `vendor\basalt\data\home`，不写 C 盘。
+- 参数测试（bench）增加 Basalt 适配器：支持 `basalt:<模型>`、上下文阶梯 + 草稿对照、OpenAI 接口计时（用 `timings.predicted_per_second` 等 llama.cpp 同名口径）；结果表显示 Basalt 标签。
+- 模型导入接受 `.basalt`（进 `models\basalt\`）。设置页/维护页的 Strata 版本管理不变。
+- 实测（RTX 5090，`Huihui-Qwen3.8-27B-abliterated-NVFP4.basalt` 19.7 GiB，SHA-256 与模型卡一致）：262144 上下文 int8 KV + vision dynamic 加载约 12.7s（16.0 GiB 显存 + 2.4 GiB 内存），问答正常；bench：32K/128K/256K 草稿关约 96 t/s，256K 草稿开约 177 t/s。selftest 全绿（生产 262/0）。
+- 另装并实测 SC117 的 `Qwen4-35B-A3B-abliterated-NVFP4.basalt`（32.02 GiB，SHA-256 与仓库 SHA256SUMS 一致）：本机 1M 上下文 int8 KV 时专家 14.2 GiB 放内存、显存 19.1 GiB，短问答 259~279 t/s；生产 `BASALT_KV=nvfp4`（KV 上限从 11.9 降到 7.2 GiB，给专家缓存留显存，整机启动约 18.7s，问答 89~237 t/s），`BASALT_MODEL=Qwen4-35B-A3B-abliterated-NVFP4`。
+## 5.4.58（2026-12-20）
+- 修：用户指定的默认模型会被重置回 Auto——DSH 把「与内置默认相同的选择（如 deepseek-flash）」的 profile 覆盖删掉；启动器以前一见 `agent-default-model` 缺失就补 `auto/auto`，导致每次启动/保存设置都回到 Auto。现在只有**首次接管 profile**（还没有 `llm-pi-ai` 条目）时才补 Auto 种子；已被接管的 profile 缺默认项时不再补（按 DSH 内置默认走）；指向已删除的本地模型仍补 Auto 兜底。
+- 配套 dsh-tasks 0.3.31：不再自动改写 `agent-default-model`（status 的 5 秒轮询、本地模型启停都不再改默认模型）。
+- selftest 246/0。
 ## 5.4.57（2026-12-19）
 - 修：模型「参数测试」（bench）里 Strata 的启动不再写死 `--ple q4`——改为跟随该模型当前在用的 PLE 表：先读运行配置 `args` + `user_args` 里最后一个 `--ple-gguf` 判 Q8/Q4，读不到再退回 `STRATA_PLE`；GGUF 构建（`ud-*` / `gsq-*` / 自定义 gguf）不传 `--ple`。Q4 表已删、换 Q8_0 后，旧逻辑会让 Strata 测试缺表失败。
 - selftest 241/0。
