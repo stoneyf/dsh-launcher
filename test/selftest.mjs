@@ -262,6 +262,26 @@ step('⑧b resume intent')
   void r3
 }
 
+// ---------- 8c. 中断兜底新端点与意图 at 字段（5.4.66） ----------
+console.log('⑧c inject / comfy watch / 意图 at 字段')
+step('⑧c inject+watch+at-field')
+{
+  const r = await api('POST', '/api/launcher/inject', {})
+  ok(r.status === 400, `inject 缺参 → 400 而非 404：${r.status}`)
+  const w = await api('POST', '/api/launcher/comfy/watch', { sessionId: 'session-abc', holder: 'selftest' })
+  ok(w.status === 200 && w.data?.ok === true, 'comfy watch 登记成功')
+  const gs = await api('GET', '/api/launcher/comfy/watch')
+  ok(gs.data?.watch?.sessionId === 'session-abc', 'watch 状态可读取（GET）')
+  const wc = await api('POST', '/api/launcher/comfy/watch', { clear: true })
+  ok(wc.status === 200, 'watch 清除成功')
+  const rf8 = join(FIXTURE, 'data', 'launcher-resume.json')
+  const r4 = await api('POST', '/api/launcher/restart', { sessionId: 'session-abc', resumeText: '继续' })
+  void r4
+  const intent8 = JSON.parse(readFileSync(rf8, 'utf8'))
+  ok(Number.isFinite(intent8.at) && Math.abs(Date.now() - intent8.at) < 60000, `意图含 at 时间戳字段：${intent8.at}`)
+  rmSync(rf8, { force: true })
+}
+
 // ---------- 9. 收尾 + 服务状态自动恢复（第二实例） ----------
 // 退出前 dsh 仍在运行（⑦ 之后）→ 退出时写 launcher-services.json；
 // 拉起第二个实例（模拟 relaunch）→ 新实例应自动恢复 dsh 并消费状态文件。
@@ -369,6 +389,38 @@ step('⑨b resume default (no intent file)')
   if (!restored2) {
     try { appendFileSync(childLog2, child2Buf) } catch { /* 忽略 */ }
   }
+}
+
+// ---------- 9c. 意图 TTL（5.4.66）：超 30 分钟的陈旧意图被新实例丢弃 ----------
+step('⑨c intent ttl discard')
+{
+  const stateFile3 = join(FIXTURE, 'data', 'launcher-services.json')
+  writeFileSync(stateFile3, JSON.stringify({ dsh: true, llm: false }))
+  const rf3 = join(FIXTURE, 'data', 'launcher-resume.json')
+  writeFileSync(rf3, JSON.stringify({ sessionId: 'session-new', text: '继续', at: Date.now() - 31 * 60 * 1000 }), 'utf8')
+  const rpcLog3 = join(FIXTURE, 'rpc-calls.log')
+  const beforeLines3 = existsSync(rpcLog3) ? readFileSync(rpcLog3, 'utf8').split('\n').filter(Boolean).length : 0
+  const child5Buf = []
+  const child5 = spawn(process.execPath, [join(here, '..', 'server', 'main.mjs'), '--port=7995'], {
+    cwd: FIXTURE, env: { ...process.env, DSH_LAUNCHER_ROOT: FIXTURE }, windowsHide: true,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  })
+  child5.stdout.on('data', d => child5Buf.push(d.toString()))
+  child5.stderr.on('data', d => child5Buf.push(d.toString()))
+  const up5 = await waitFor(async () => {
+    return (await fetch('http://127.0.0.1:7995/api/ping').then(() => true).catch(() => false))
+  }, 15000)
+  ok(up5 === true, '第五实例已启动 :7995（带陈旧意图）')
+  await sleep(6000)
+  const allLines3 = existsSync(rpcLog3) ? readFileSync(rpcLog3, 'utf8').split('\n').filter(Boolean) : []
+  const added3 = allLines3.slice(beforeLines3).map(l => { try { return JSON.parse(l) } catch { return null } })
+    .filter(x => x?.endpoint === 'session/prompt')
+  ok(added3.length === 0, '陈旧意图（超 30 分钟）→ 不发「继续」（TTL 丢弃）')
+  ok(!existsSync(rf3), '陈旧意图文件已被消费丢弃（删除）')
+  ok(child5Buf.join('').includes('续跑意图已过期'), '丢弃日志含「续跑意图已过期」')
+  spawnSync('taskkill', ['/PID', String(child5.pid), '/T', '/F'], { windowsHide: true })
+  await sleep(300)
+  rmSync(rf3, { force: true })
 }
 
 // ---------- 10. 开机自启服务锁（4.1.8）：跨实例互斥 ----------

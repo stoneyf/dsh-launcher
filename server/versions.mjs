@@ -653,7 +653,6 @@ export async function strataVersionInfo() {
 /** 更新 Strata：下载 + 验签 + 试启动（失败自动回滚），进度走 updateEvents。 */
 export async function updateStrata() {
   if (!strataInstalled()) throw new Error('Strata 未安装')
-  if (updateRunning) throw new Error('已有更新任务进行中，请稍候。')
   updateRunning = true
   emit('strata', '开始更新 Strata（下载 + 验签 + 试启动）……')
   try {

@@ -11,10 +11,10 @@
  *  - 停 ComfyUI：关进程（不强制停本地模型；本地若在跑就继续）
  */
 
-import { existsSync } from 'node:fs'
+import { existsSync, readFileSync, writeFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { execSync, spawn } from 'node:child_process'
-import { readConfig } from './core.mjs'
+import { readConfig, DIRS } from './core.mjs'
 
 const comfyDir = () => String(readConfig().COMFYUI_DIR ?? '').trim() || 'D:\\ComfyUI'
 const comfyPort = () => Number(readConfig().COMFYUI_PORT) || 8188
@@ -129,4 +129,158 @@ export function stopComfyAsync({ startLocal = null } = {}) {
   beginOp('stop')
   runInBackground(async () => { await stopComfy({ startLocal }).then(() => endOp({ phase: 'done' })) })
   return { ok: true, queued: true, op: comfyOp() }
+}
+
+// ---------- 5.4.66 中断兜底方案场景③：ComfyUI 完成 watcher ----------
+// 登记来源：dsh-tasks 的 gpu acquire（带 sessionId）→ POST /api/launcher/comfy/watch。
+// 完成判定：/queue 忙→闲的边沿；摘要取自 /history 最新条目（success/error/输出文件）。
+// 完成后经 main.mjs 传入的 inject 回调（dshRpc session/prompt）向会话注入一条消息，触发新一轮。
+// 启动器重启后 restoreComfyWatch() 从盘上恢复并对账：停机期间漏掉的完成也在这里补发。
+// 沿用绘世启动器约定：watcher 只观察 8188，不代管 ComfyUI 启停。
+const WATCH_FILE = () => join(DIRS.data, 'comfy-watch.json')
+const WATCH_MAX_MS = 4 * 60 * 60 * 1000
+let watch = null
+let watchWasBusy = false
+let watchTimer = null
+let watchInject = null
+
+async function watchFetchJson(url) {
+  try {
+    const r = await fetch(url, { signal: AbortSignal.timeout(3000) })
+    if (!r.ok) return null
+    return await r.json()
+  } catch { return null }
+}
+
+function normTs(v) {
+  const n = Number(v)
+  if (!Number.isFinite(n) || n <= 0) return 0
+  return n > 1e12 ? n : n * 1000
+}
+
+function latestHistoryEntry(hist) {
+  if (hist === null || typeof hist !== 'object') return null
+  const entries = Object.entries(hist)
+  if (entries.length === 0) return null
+  entries.sort((a, b) => normTs(b[1]?.status?.completed ?? b[1]?.status?.completed_ts) - normTs(a[1]?.status?.completed ?? a[1]?.status?.completed_ts))
+  const [promptId, v] = entries[0]
+  return { promptId, ...v }
+}
+
+function watchSummary(w, entry) {
+  const status = entry?.status?.status_str ?? 'unknown'
+  const files = []
+  const outputs = entry?.outputs ?? {}
+  for (const nodeId of Object.keys(outputs)) {
+    const msgs = outputs[nodeId]?.images ?? outputs[nodeId]?.gifs ?? outputs[nodeId]?.videos ?? []
+    for (const m of msgs) if (m?.filename) files.push(m.filename)
+  }
+  const head = status === 'success' ? '成功' : status === 'error' ? '失败' : `状态 ${status}`
+  return `ComfyUI 生成${head}（watcher：holder=${w.holder ?? 'comfyui'}，prompt=${entry?.promptId ?? '-'}${files.length ? `，输出：${files.slice(0, 5).join(', ')}` : ''}）。请按会话账本继续后续工作。`
+}
+
+function persistWatch() {
+  try {
+    if (watch === null || watch.state === 'done' || watch.state === 'expired') rmSync(WATCH_FILE(), { force: true })
+    else writeFileSync(WATCH_FILE(), JSON.stringify({ sessionId: watch.sessionId, holder: watch.holder, armedAt: watch.armedAt, state: watch.state }, null, 2), 'utf8')
+  } catch (e) { console.error('[launcher] comfy-watch 持久化失败:', e.message) }
+}
+
+function startWatchTimer() {
+  if (watchTimer) clearInterval(watchTimer)
+  watchTimer = setInterval(() => { void watchTick() }, 10000)
+  watchTimer.unref?.()
+}
+
+async function watchTick() {
+  if (watch === null || watch.state === 'done' || watch.state === 'expired') return
+  if (Date.now() - watch.armedAt > WATCH_MAX_MS) {
+    watch.state = 'expired'
+    persistWatch()
+    if (watchInject) {
+      try { await watchInject(watch.sessionId, 'ComfyUI watcher 超时（4 小时内未见完成信号），请人工检查 8188 的 /queue 与 /history。') } catch (e) { console.error('[launcher] comfy-watch 超时注入失败:', e.message) }
+    }
+    return
+  }
+  const q = await watchFetchJson(`http://127.0.0.1:${comfyPort()}/queue`)
+  const busy = Boolean(q && ((q.queue_running ?? []).length > 0 || (q.queue_pending ?? []).length > 0))
+  if (busy) {
+    watchWasBusy = true
+    if (watch.state !== 'running') { watch.state = 'running'; persistWatch() }
+    return
+  }
+  if (watchWasBusy && watch.state === 'running') {
+    watchWasBusy = false
+    const hist = await watchFetchJson(`http://127.0.0.1:${comfyPort()}/history`)
+    const entry = latestHistoryEntry(hist)
+    const text = watchSummary(watch, entry)
+    watch.state = 'done'
+    persistWatch()
+    if (watchInject) {
+      try {
+        await watchInject(watch.sessionId, text)
+        console.log(`[launcher] comfy-watch：完成消息已注入 ${watch.sessionId}`)
+      } catch (e) { console.error('[launcher] comfy-watch 注入失败:', e.message) }
+    }
+  }
+}
+
+export function armComfyWatch({ sessionId, holder = null, inject = null } = {}) {
+  if (typeof sessionId !== 'string' || sessionId.trim() === '') return { ok: false, error: '需要 sessionId' }
+  watchInject = inject
+  watch = { sessionId: sessionId.trim(), holder, armedAt: Date.now(), state: 'armed' }
+  watchWasBusy = false
+  persistWatch()
+  startWatchTimer()
+  console.log(`[launcher] comfy-watch 已登记：${watch.sessionId}（holder=${holder ?? 'comfyui'}）`)
+  return { ok: true, watch: comfyWatchStatus() }
+}
+
+export function comfyWatchStatus() {
+  if (watch === null) return null
+  return { ...watch, ageMs: Date.now() - watch.armedAt }
+}
+
+export function disarmComfyWatch() {
+  watch = null
+  watchWasBusy = false
+  if (watchTimer) { clearInterval(watchTimer); watchTimer = null }
+  try { rmSync(WATCH_FILE(), { force: true }) } catch { /* 忽略 */ }
+  return { ok: true }
+}
+
+export async function restoreComfyWatch(inject) {
+  watchInject = inject
+  let rec = null
+  try {
+    if (existsSync(WATCH_FILE())) rec = JSON.parse(readFileSync(WATCH_FILE(), 'utf8'))
+  } catch { return null }
+  if (rec === null || typeof rec.sessionId !== 'string') return null
+  watch = {
+    sessionId: rec.sessionId,
+    holder: rec.holder ?? null,
+    armedAt: Number(rec.armedAt) || Date.now(),
+    state: rec.state === 'running' ? 'running' : 'armed',
+  }
+  startWatchTimer()
+  console.log(`[launcher] comfy-watch 已从盘上恢复：${watch.sessionId}（state=${watch.state}）`)
+  // 对账：队列空闲且 /history 有晚于登记时刻的完成记录 → 停机期间漏掉的完成，补发。
+  const q = await watchFetchJson(`http://127.0.0.1:${comfyPort()}/queue`)
+  const busy = Boolean(q && ((q.queue_running ?? []).length > 0 || (q.queue_pending ?? []).length > 0))
+  if (!busy) {
+    const hist = await watchFetchJson(`http://127.0.0.1:${comfyPort()}/history`)
+    const entry = latestHistoryEntry(hist)
+    const completedAt = normTs(entry?.status?.completed ?? entry?.status?.completed_ts)
+    if (entry && completedAt > watch.armedAt) {
+      watch.state = 'done'
+      persistWatch()
+      if (inject) {
+        try {
+          await inject(watch.sessionId, watchSummary(watch, entry))
+          console.log(`[launcher] comfy-watch 恢复对账：漏掉的完成消息已补发 ${watch.sessionId}`)
+        } catch (e) { console.error('[launcher] comfy-watch 恢复补发失败:', e.message) }
+      }
+    }
+  }
+  return comfyWatchStatus()
 }

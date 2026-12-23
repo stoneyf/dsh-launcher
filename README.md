@@ -1,3 +1,18 @@
+## 5.4.66（2026-12-23）
+- **会话中断兜底落地（设计稿 `workspace\dsh-session-interrupt-fallback.md` v1→v2）**：
+  - **续跑意图 TTL**：意图文件加 `at` 字段，超 30 分钟的陈旧意图被新实例丢弃（`续跑意图已过期` 日志），防「agent 预写意图后重启没发生、很久之后一次无关 GUI 重启突然发陈旧继续」。
+  - **`POST /api/launcher/inject`**：任意时刻向会话发一条用户消息的独立端点（复用续跑的等待 dsh 就绪与 not-found 回落逻辑），不依赖重启链路；供脱离进程脚本／dsh-tasks 使用。
+  - **ComfyUI 完成 watcher**（`server/comfy.mjs`）：`POST /api/launcher/comfy/watch` 登记（dsh-tasks gpu acquire 带 sessionId 时自动登记）、`GET` 查状态、`{clear:true}` 清除；轮询 8188 /queue 忙→闲边沿 + /history 最新条目，完成后经 session/prompt 向会话注入摘要（成功/失败/输出文件/耗时）；watcher 状态持久化 `data\comfy-watch.json`，启动器重启后 `restoreComfyWatch` 恢复并对账补发停机期间漏掉的完成；4 小时上限超时注入超时告知。watcher 只观察 8188，不代管 ComfyUI 启停（沿用绘世启动器约定）。
+  - **dsh-tasks 侧**：① 租约期模型不可用（ECONNREFUSED/ETIMEDOUT/fetch failed 等，**不以云端可用为前提**）→ 延迟重试：轮询租约释放后补发「继续」，由 release 路径显存门控重拉本地；每会话 30 分钟上限 2 次。② gpu acquire 路由成功且带 sessionId 时向启动器登记 comfy watch。
+- **路由与降级顺序按「默认云端不可用」设计**：跑图期间不阻塞等显存；云端不可达或钉死本地模型时排队/延迟重试，恢复链=完成检测→release→显存门控重拉本地。
+- selftest 271/0（新增 ⑧c inject/watch/意图 at 字段 5 条、⑨c 意图 TTL 丢弃 4 条）；备份 `server\main.mjs.bak-5.4.66`、`server\comfy.mjs.bak-5.4.66`、`dsh-tasks\lib\index.js.bak-5.4.66-fallback`。
+
+## 5.4.65（2026-12-22）
+- **修 Strata API 更新通道重复锁检查**：updateComponent 先置 updateRunning 再调 updateStrata，后者重复检查同一把锁 → `POST /api/update/strata/update` 与 GUI「更新 Strata」必报「已有更新任务进行中」（仅 strata 中招，harness/llama/node 无此检查）。删除 updateStrata 里的重复检查；当日 18:30 启动器重启后已验证生效（首 POST 202 并真实执行更新，再次 POST 的 409 为路由级正常锁竞争）。备份 `server\versions.mjs.bak-strata-lock-20261222`。
+- **strata-patches 识别 0.1.89 上游已吸收的两处补丁**：serve-flags-ple-io（上游以 MAIN_RUN_ARGS 取代 STRATA_SERVE_FLAGS，自带 `--ple-io direct`）、vision-pass-through（上游 bare_vision() + 按引擎能力过滤接管 --vision）——两条的 test() 改为「原检测 OR 上游实现检测」，applyStrataPatches 恢复 `failed: []`。备份 `server\strata-patches.mjs.bak-strata-obsolete-20261222`。
+- **重打 scratch 保留策略补丁**：dsh-workspace-changes 的 pruneScratchDirs 在 12-20 被 node_modules 重装覆盖（原脚本与 .bak 同失）——重建 `workspace\patch-scratch-retention.mjs` 并重打（新建快照前清理：>24h 删、总量 20GB 封顶从最旧删、至少留 1 个；下次 dsh 重启生效）。
+- selftest 262/0；launcher-dev 同步。
+
 ## 5.4.64（2026-12-21）
 - **重启续跑回落**：整机重启（/api/launcher/restart）后，若指定 sessionId 在 dsh 里查不到（session/prompt 报 not-found），不再直接放弃，而是回落到「最近修改的会话」重试发续跑消息。修的是用户体感「重启后对话终止、要自己发消息才活」——根因是续跑消息发出时会话尚未被 dsh 认领/或 id 不匹配，消息落空。
 - Basalt 版本管理补完（5.4.63 后端三路由 + 去重）：/api/versions/basalt/versions|switch|update 可用，options 统一去 v 前缀。

@@ -677,6 +677,9 @@ route('POST', /^\/api\/launcher\/switch$/, async (req, res) => {
 const SERVICE_STATE_FILE = join(DIRS.data, 'launcher-services.json')
 // 重启续跑意图：重启请求里指定（或默认取最近更新的）会话，新实例恢复 dsh 后自动发「继续」
 const RESUME_STATE_FILE = join(DIRS.data, 'launcher-resume.json')
+// 5.4.66 中断兜底：意图 TTL。agent 预写的意图若超过 30 分钟才被消费（重启没发生／信使死在路上），
+// 视为过期丢弃——避免很久之后一次无关的 GUI 重启突然发出一条陈旧「继续」。
+const INTENT_TTL_MS = 30 * 60 * 1000
 
 /** 从重启请求体解析续跑意图：显式 sessionId 优先，缺省取最近更新过的会话。 */
 function buildResumeIntent(body) {
@@ -684,7 +687,7 @@ function buildResumeIntent(body) {
   if (!sessionId) sessionId = sessions.listSessions()[0]?.id ?? ''
   if (!sessionId) return null
   const text = String(body?.resumeText ?? body?.text ?? '').trim().slice(0, 500) || '继续'
-  return { sessionId, text }
+  return { sessionId, text, at: Date.now() }
 }
 
 route('POST', /^\/api\/launcher\/restart$/, async (req, res) => {
@@ -709,6 +712,43 @@ route('POST', /^\/api\/launcher\/restart$/, async (req, res) => {
 route('POST', /^\/api\/quit$/, (req, res) => {
   sendJson(res, 200, { ok: true })
   void shutdown('api-quit')
+})
+
+// ---------- 5.4.66 中断兜底：注入端点与 ComfyUI 完成 watch 登记 ----------
+// /api/launcher/inject：脱离进程脚本／dsh-tasks 在任意时刻向会话发一条消息
+//（复用 sendSessionMessage 的等待与回落逻辑），不依赖重启链路。
+route('POST', /^\/api\/launcher\/inject$/, async (req, res) => {
+  let body = null
+  try { body = await readBody(req) } catch { body = null }
+  const sessionId = typeof body?.sessionId === 'string' ? body.sessionId.trim() : ''
+  const text = typeof body?.text === 'string' ? body.text.trim() : ''
+  if (sessionId === '' || text === '') { sendError(res, 400, '需要 sessionId 与 text'); return }
+  sendJson(res, 202, { ok: true, queued: true, sessionId, text: text.slice(0, 120) })
+  void sendSessionMessage(sessionId, text).then((r) => {
+    if (!r?.ok) console.error('[launcher] inject 未送达:', JSON.stringify(r))
+  })
+})
+
+// /api/launcher/comfy/watch：登记／清除／查询 ComfyUI 完成 watcher。
+// 登记来源：dsh-tasks gpu acquire（带 sessionId）；清除用 { clear: true }。
+route('POST', /^\/api\/launcher\/comfy\/watch$/, async (req, res) => {
+  try {
+    const body = await readBody(req)
+    const { armComfyWatch, disarmComfyWatch } = await import('./comfy.mjs')
+    if (body?.clear === true) { sendJson(res, 200, disarmComfyWatch()); return }
+    const r = armComfyWatch({
+      sessionId: typeof body?.sessionId === 'string' ? body.sessionId : '',
+      holder: typeof body?.holder === 'string' ? body.holder : null,
+      inject: sendSessionMessage,
+    })
+    sendJson(res, r.ok ? 200 : 400, r)
+  } catch (e) { sendError(res, 500, e.message) }
+})
+route('GET', /^\/api\/launcher\/comfy\/watch$/, async (req, res) => {
+  try {
+    const { comfyWatchStatus } = await import('./comfy.mjs')
+    sendJson(res, 200, { watch: comfyWatchStatus() })
+  } catch (e) { sendError(res, 500, e.message) }
 })
 
 // Win11 24H2+ 的资源管理器会为每次打开创建独立进程/窗口，且窗口常常停在
@@ -920,6 +960,36 @@ async function dshRpc(dshUrl, endpoint, payload) {
   throw new Error(err ? `dsh ${endpoint}：${err.code} ${err.message}` : `dsh ${endpoint} HTTP ${r.status}`)
 }
 
+/** 向指定会话发一条用户消息：等 dsh 就绪（最长 4 分钟）；not-found 回落最近会话重试（5.4.64）。
+ *  5.4.66：从 consumeResumeIntent 抽出，供 /api/launcher/inject 与 comfy-watch 复用。 */
+async function sendSessionMessage(sessionId, text) {
+  const deadline = Date.now() + 240000
+  let lastError = null
+  while (Date.now() < deadline) {
+    try {
+      const st = services.dshStatus()
+      if (!st.running || !st.url) { lastError = 'dsh 尚未就绪'; await sleep(3000); continue }
+      const value = await dshRpc(st.url, 'session/prompt', {
+        args: { request: { requestId: crypto.randomUUID(), sessionId, mode: 'queue', content: [{ type: 'text', text }] } },
+      })
+      console.log(`[launcher] 会话消息已送达（accepted=${value?.accepted === true}）`)
+      return { ok: true, accepted: value?.accepted === true, sessionId }
+    } catch (error) {
+      lastError = error.message
+      if (/not-found/i.test(error.message)) {
+        console.warn(`[launcher] 会话消息：${sessionId} 不存在，回落最近会话重试: ${error.message}`)
+        const latest = sessions.listSessions()[0]
+        if (latest?.id && latest.id !== sessionId) { sessionId = latest.id; await sleep(3000); continue }
+        console.warn(`[launcher] 会话消息失败（无可用会话）: ${error.message}`)
+        return { ok: false, error: error.message }
+      }
+    }
+    await sleep(3000)
+  }
+  console.warn(`[launcher] 会话消息超时（等待 dsh 就绪 240s 未果）: ${lastError}`)
+  return { ok: false, error: lastError }
+}
+
 /** 消费续跑意图：等 dsh 就绪（最长 4 分钟）后向目标会话发一条用户消息。
  *  目标优先级：显式意图文件（重启请求带 sessionId/resumeText）＞ 重启路径缺省（最近更新的会话）。
  *  缺省兜底很重要：重启前运行的旧实例若是老版本代码（还没写意图文件），新实例也能照常续跑最近会话。 */
@@ -936,38 +1006,13 @@ async function consumeResumeIntent(restarted = false) {
     if (latest?.id) intent = { sessionId: latest.id, text: '继续' }
   }
   if (!intent?.sessionId) return
+  if (intent?.at && Date.now() - Number(intent.at) > INTENT_TTL_MS) {
+    console.log(`[launcher] 续跑意图已过期（超 30 分钟），丢弃：${intent.sessionId}`)
+    return
+  }
   const text = String(intent.text ?? '').trim() || '继续'
   console.log(`[launcher] 重启续跑：${intent.sessionId} ← 「${text}」`)
-  const deadline = Date.now() + 240000
-  let lastError = null
-  while (Date.now() < deadline) {
-    try {
-      const st = services.dshStatus()
-      if (!st.running || !st.url) { lastError = 'dsh 尚未就绪'; await sleep(3000); continue }
-      const value = await dshRpc(st.url, 'session/prompt', {
-        args: { request: { requestId: crypto.randomUUID(), sessionId: intent.sessionId, mode: 'queue', content: [{ type: 'text', text }] } },
-      })
-      console.log(`[launcher] 续跑消息已送达（accepted=${value?.accepted === true}）`)
-      return
-    } catch (error) {
-      lastError = error.message
-      if (/not-found/i.test(error.message)) {
-        // 5.4.64：指定的会话 id 在 dsh 里查不到时，不再直接放弃——
-        // 回落到「最近修改的会话」重试（用户体感：重启后续跑消息没发出去、要自己发消息才活）。
-        console.warn(`[launcher] 重启续跑：会话 ${intent.sessionId} 不存在，回落最近会话重试: ${error.message}`)
-        const latest = sessions.listSessions()[0]
-        if (latest?.id && latest.id !== intent.sessionId) {
-          intent = { sessionId: latest.id, text }
-          console.log(`[launcher] 重启续跑回落到 ${latest.id}`)
-        } else {
-          console.warn(`[launcher] 重启续跑失败（无可用会话）: ${error.message}`)
-          return
-        }
-      }
-    }
-    await sleep(3000)
-  }
-  console.warn(`[launcher] 重启续跑超时（等待 dsh 就绪 240s 未果）: ${lastError}`)
+  await sendSessionMessage(intent.sessionId, text)
 }
 
 export function startServer({ port = 0, onRelaunch = null } = {}) {
@@ -1020,6 +1065,13 @@ export function startServer({ port = 0, onRelaunch = null } = {}) {
         const restored = await consumeServiceState()
         // 重启续跑（4.1.5）：重启路径（上实例有运行中的服务）时，等 dsh 就绪后自动向目标会话发「继续」
         void consumeResumeIntent(false) // 6.2.2：没显式意图就不兜底发「继续」（正常重启不该多发消息）
+        // 5.4.66：ComfyUI 完成 watcher 从盘上恢复（停机期间漏掉的完成在此对账补发）。
+        void (async () => {
+          try {
+            const { restoreComfyWatch } = await import('./comfy.mjs')
+            await restoreComfyWatch(sendSessionMessage)
+          } catch (e) { console.warn('[launcher] comfy-watch 恢复失败:', e.message) }
+        })()
         // 静默模式 = 开机/静默拉起：干净开机（无状态文件）时，按「开机自动启动服务」选项启动服务
         if (!restored && process.argv.includes('--silent')) void ensureAutoStartServices()
         // D（4.5）：Auto 兜底看门狗——本地模型挂掉 >30s 时自动切会话到云端

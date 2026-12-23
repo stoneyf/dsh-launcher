@@ -74,7 +74,7 @@ const PATCHES = [
   {
     id: 'serve-flags-ple-io',
     file: join('strata_control', 'qwen4_family.py'),
-    test: (s) => /STRATA_SERVE_FLAGS = _HaloFlagDict\(\{"--ple-io": 1,/.test(s),
+    test: (s) => /STRATA_SERVE_FLAGS = _HaloFlagDict\(\{"--ple-io": 1,/.test(s) || /MAIN_RUN_ARGS = \["--ple-io"/.test(s),  // 0.1.89: upstream MAIN_RUN_ARGS carries --ple-io
     apply: (s) => {
       const anchor = 'STRATA_SERVE_FLAGS = _HaloFlagDict({"--model": 1,'
       if (!s.includes(anchor)) return null
@@ -119,7 +119,7 @@ const PATCHES = [
   {
     id: 'vision-pass-through',
     file: join('serve', 'qwen4_kind.py'),
-    test: (s) => s.includes('if a == "--vision":'),
+    test: (s) => s.includes('if a == "--vision":') || s.includes('def bare_vision(args'),  // 0.1.89: upstream bare_vision() handles --vision
     apply: (s) => {
       const old = '    while i < len(args):\n        a = args[i]\n        if a in known:'
       if (!s.includes(old)) return null
