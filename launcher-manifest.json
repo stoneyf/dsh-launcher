@@ -1,5 +1,5 @@
 {
-    "version":  "5.4.66",
-    "notes":  "5.4.66（2026-12-23）：会话中断兜底落地——+POST /api/launcher/inject 注入端点、ComfyUI 完成 watcher（登记/查询/清除/恢复对账，持久化 data/comfy-watch.json）、续跑意图 at 字段＋30 分钟 TTL、sendSessionMessage 抽出复用；配套 dsh-tasks 0.3.32（私有库）Auto 去云端依赖。含 5.4.65：Strata 更新通道重复锁修复、strata-patches 识别上游已吸收补丁、scratch 保留补丁重打。selftest 271/0。",
-    "url":  "https://github.com/stoneyf/dsh-launcher/releases/download/v5.4.66/launcher-v5.4.66.zip"
+    "version":  "5.4.67",
+    "notes":  "DSHW_TRUSTED_HOSTS 透传（services.mjs startDsh env 块 + launcher.env 配置）：dsh-whale-widget 自带栅栏在 dsh 0.3 上只认回环+环境变量列表（connection 服务无 requestRejection），透传后远程页/隧道直连 /dsh-whale/* 由 403 恢复 200，鲸鱼娘挂件远程页复活；selftest 271/0。",
+    "url":  "https://github.com/stoneyf/dsh-launcher/releases/download/v5.4.67/launcher-v5.4.67.zip"
 }

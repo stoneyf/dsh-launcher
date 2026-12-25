@@ -1,3 +1,6 @@
+## 5.4.67（2026-12-25）
+- **透传 `DSHW_TRUSTED_HOSTS` 给 dsh 进程**（`server/services.mjs` startDsh env 块，取值 `launcher.env` 的 `DSHW_TRUSTED_HOSTS`）：dsh 0.3 的 connection 服务无 `requestRejection`，dsh-whale-widget 自带信任栅栏退化为「只认回环 + DSHW_TRUSTED_HOSTS 列表」，远程页（dsh.shiyuanfa.org）直连 `/dsh-whale/*` 全 403、鲸鱼娘挂件不出现。launcher.env 已配 `DSHW_TRUSTED_HOSTS=dsh.shiyuanfa.org`。备份 `server\services.mjs.bak-5.4.67`。
+
 ## 5.4.66（2026-12-23）
 - **会话中断兜底落地（设计稿 `workspace\dsh-session-interrupt-fallback.md` v1→v2）**：
   - **续跑意图 TTL**：意图文件加 `at` 字段，超 30 分钟的陈旧意图被新实例丢弃（`续跑意图已过期` 日志），防「agent 预写意图后重启没发生、很久之后一次无关 GUI 重启突然发陈旧继续」。
