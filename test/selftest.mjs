@@ -212,6 +212,30 @@ step('⑦ orphan port-holder kill')
   dshUrl1 = ready.url; dshPid1 = ready.pid
 }
 
+// ---------- 7b. 本机打开直连回环（5.4.72） ----------
+console.log('⑦b 本机打开直连回环（5.4.72）')
+step('⑦b local harness url start')
+{
+  const dshUrlPath = join(FIXTURE, 'logs', 'dsh.url')
+  const origFile = readFileSync(dshUrlPath, 'utf8').trim()
+  // a) 文件本来就是回环地址 → 原样返回（幂等）
+  const rA = await api('GET', '/api/harness/url')
+  ok(rA.status === 200 && rA.data?.url === origFile && rA.data?.publicUrl === origFile,
+    "回环地址幂等原样返回: " + rA.data?.url)
+  // b) 文件是公网地址 → 改写为 127.0.0.1:实际端口，token 保留；publicUrl 保留原地址
+  const pub = "https://dsh.shiyuanfa.org/?token=" + tokenOf(origFile)
+  writeFileSync(dshUrlPath, pub, 'ascii')
+  const rB = await api('GET', '/api/harness/url')
+  ok(rB.data?.publicUrl === pub, "publicUrl 原样保留: " + rB.data?.publicUrl)
+  ok(rB.data?.url === "http://127.0.0.1:" + DSH_PORT + "/?token=" + tokenOf(origFile),
+    "公网地址已改写为回环直连: " + rB.data?.url)
+  // c) dsh.url 缺失 → url/publicUrl 均为 null（沿用「未运行」语义）
+  rmSync(dshUrlPath, { force: true })
+  const rC = await api('GET', '/api/harness/url')
+  ok(rC.data?.url === null && rC.data?.publicUrl === null, 'dsh.url 缺失时返回 null')
+  writeFileSync(dshUrlPath, origFile, 'ascii')
+}
+
 // ---------- 8. llm 重启错误路径（fixture 无 llama-server.exe） ----------
 console.log('⑧ llm 重启错误路径')
 step('⑧ llm restart error path')

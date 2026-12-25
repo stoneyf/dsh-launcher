@@ -249,6 +249,29 @@ export function dshStatus() {
   return { running, pid: running ? pid : null, host: cfg.DSH_HOST, port: Number(cfg.DSH_PORT), url }
 }
 
+/**
+ * 5.4.72：本机「打开 Harness / 复制地址」走回环直连。
+ * dsh 配了 publicUrl 后 logs\dsh.url 记的是对外地址（公网域名 → Cloudflare → 隧道），
+ * 本机照它打开也要出公网绕一圈；这里把地址改写回 http://127.0.0.1:<实际端口>，
+ * token 查询原样保留。端口以 state.dsh.port（启动时实际使用值，含随机回落）为准，
+ * 缺失时回落 DSH_PORT 配置。已是回环/本地地址则原样返回；dsh.url 缺失返回 null。
+ */
+export function localHarnessUrl() {
+  let raw = null
+  try { raw = readFileSync(join(DIRS.logs, 'dsh.url'), 'utf8').trim() || null } catch { /* 未运行 */ }
+  if (!raw) return null
+  try {
+    const u = new URL(raw)
+    if (u.hostname === '127.0.0.1' || u.hostname === 'localhost' || u.hostname.includes('::1')) return raw
+    const port = Number(state.dsh?.port) || Number(readConfig().DSH_PORT)
+    if (!Number.isInteger(port) || port <= 0) return raw
+    u.protocol = 'http:'
+    u.hostname = '127.0.0.1'
+    u.port = String(port)
+    return u.toString()
+  } catch { return raw }
+}
+
 export function anyServiceRunning() {
   return state.llm?.running === true || state.dsh?.running === true
 }

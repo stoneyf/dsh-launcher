@@ -26,7 +26,7 @@ import {
   bumpAutoMoeOverride, autoMoeLayers, moePerLayerMiB,
   isRouterMode,
   llmEngine, strataInstalled, strataModelList, actualLlmParams, ensureBskDaemon,
-  basaltInstalled, basaltModelList, basaltModelId, basaltCtxFor, BASALT_DIR,
+  basaltInstalled, basaltModelList, basaltModelId, basaltCtxFor, BASALT_DIR, engineRegistry,
 } from './core.mjs'
 import * as services from './services.mjs'
 import * as gpu from './gpu.mjs'
@@ -238,6 +238,8 @@ route('GET', /^\/api\/status$/, async (req, res) => {
     vramEstimate,
     routerModels,
     models: listModels(),
+    // 5.4.71：引擎注册表（单一真相源），dsh-tasks 面板的切换候选与白名单消费它
+    engines: engineRegistry(),
     // 5.1.9：推理引擎（llama.cpp / strata / basalt）与各引擎已装模型，给模型页的引擎下拉用
     engine: {
       current: llmEngine(),
@@ -578,13 +580,18 @@ route('POST', /^\/api\/chat\/test$/, async (req, res) => {
 route('GET', /^\/api\/harness\/url$/, (req, res) => {
   let url = null
   try { url = readFileSync(join(DIRS.logs, 'dsh.url'), 'utf8').trim() } catch { /* 未运行 */ }
-  sendJson(res, 200, { url })
+  // 5.4.72：本机打开走回环直连——dsh.url 是对外地址（公网域名 → Cloudflare → 隧道），
+  // 本机照它打开也要出公网绕一圈；publicUrl 字段保留原对外地址（发给手机用）。
+  const local = services.localHarnessUrl()
+  sendJson(res, 200, { url: local ?? url, publicUrl: url })
 })
 route('POST', /^\/api\/harness\/open$/, (req, res) => {
   let url = null
   try { url = readFileSync(join(DIRS.logs, 'dsh.url'), 'utf8').trim() } catch { /* 未运行 */ }
-  if (url) openBrowser(url)
-  sendJson(res, 200, { url, opened: Boolean(url) })
+  // 5.4.72：同 /api/harness/url——本机打开优先回环直连。
+  const local = services.localHarnessUrl()
+  if (local) openBrowser(local)
+  sendJson(res, 200, { url: local ?? url, publicUrl: url, opened: Boolean(local) })
 })
 
 // 5.4.48：自动调参——按当下真实余量给出「该用多大上下文」，并说明依据。

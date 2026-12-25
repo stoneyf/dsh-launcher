@@ -1,5 +1,5 @@
 {
-    "version":  "5.4.68",
-    "notes":  "DSHW_ADMIN_HOSTS 透传（services.mjs startDsh env 块 + launcher.env 配置）：dsh-whale-widget v761 S1 写栅栏只认回环 + DSHW_ADMIN_HOSTS 列表（默认空），远程页（手机）保存鲸鱼设置报 403；透传后远程页写请求恢复。读侧不受影响（5.4.67 DSHW_TRUSTED_HOSTS 已覆盖）。selftest 271/0。",
-    "url":  "https://github.com/stoneyf/dsh-launcher/releases/download/v5.4.68/launcher-v5.4.68.zip"
+    "version":  "5.4.72",
+    "notes":  "批量发布：本 tag 涵盖 5.4.69 ~ 5.4.72 的改动（5.4.69~71 此前未单独发布）。\n\n- 5.4.72 本机「打开 Harness」改回环直连：logs\\dsh.url 的公网域名自动改写为 http://127.0.0.1:\u003c实际端口\u003e/?token=…（token 保留、兼容随机端口回落、已是回环则幂等），/api/harness/url 与 /api/harness/open 生效，响应新增 publicUrl 字段保留公网地址。本机打开与传文件不再绕 Cloudflare 隧道；手机扫码/公网地址不受影响。selftest 275/0（新增 ⑦b 组 3 条）。\n- 5.4.71 引擎注册表单一真相源：/api/status 新增 engines 字段（llamacpp/strata/basalt + 候选模型），dsh-tasks 面板切换候选改读注册表。\n- 5.4.70 strataLaunchTarget 磁盘兜底：run config 缺失但 models\\strata\\models 含 *.strata 时按自定义走 --model-path 就地跑。\n- 5.4.69 Strata 模型列表改磁盘扫描口径：与 Basalt 对齐，models\\strata\\models 与 custom\\ 内含 *.strata 即 present，不再依赖 strata CLI registry。",
+    "url":  "https://github.com/stoneyf/dsh-launcher/releases/download/v5.4.72/launcher-v5.4.72.zip"
 }

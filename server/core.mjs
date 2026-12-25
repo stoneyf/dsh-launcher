@@ -6,13 +6,13 @@
  * 端口占用者查询（netstat）与等待端口释放，服务重启编排依赖。
  */
 import { existsSync, readFileSync, writeFileSync, mkdirSync, readdirSync, statSync } from 'node:fs'
-import { dirname, join, resolve } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { spawnSync } from 'node:child_process'
 import { createRequire } from 'node:module'
 import net from 'node:net'
 
-export const LAUNCHER_VERSION = '5.4.68'
+export const LAUNCHER_VERSION = '5.4.72'
 
 const serverDir = dirname(fileURLToPath(import.meta.url))
 /** 根目录：默认取 server 上一级；DSH_LAUNCHER_ROOT 可覆盖（与传给 dsh 进程的同名变量一致，便于测试与外部发现）。 */
@@ -119,17 +119,24 @@ export function strataInstalled() { return existsSync(STRATA_CMD) }
 
 /** 已安装的 Strata 模型（`strata models list`）：[{id, state}]。state=present 才可用。 */
 export function strataModelList() {
-  if (!strataInstalled()) return []
-  try {
-    const r = spawnSync(STRATA_CMD, ['models', 'list'], { cwd: STRATA_HOME, encoding: 'utf8', timeout: 30000, windowsHide: true, shell: true })
-    const out = String(r.stdout ?? '') + String(r.stderr ?? '')
-    const rows = []
-    for (const line of out.split(/\r?\n/)) {
-      const m = line.match(/^(\S+)\s+(present|missing|partial)\b/i)
-      if (m) rows.push({ id: m[1], state: m[2].toLowerCase() })
+  // 5.4.69：口径与 basaltModelList 对齐——「磁盘上有模型」即 present（用户 2026-12-25 规矩：
+  //   llama/strata/basalt 三引擎同等对待；引擎切换只改「未运行」标签）。
+  //   旧版走 strata CLI 的 registry：registry 与目录脱节（4 个变体全报 missing_or_invalid，
+  //   而真实目录 models\strata\models\qwen4-35b-a3b 不在 registry 里），解析正则又只认旧词汇
+  //   present|missing|partial，空清单导致 local-strata 不挂载、模型下拉里 Strata 整组消失。
+  //   现改为扫 models\ 与 custom\ 目录：子目录内含 *.strata 即 present。
+  const out = []
+  for (const sub of ['models', 'custom']) {
+    let ents
+    try { ents = readdirSync(join(DIRS.models, 'strata', sub), { withFileTypes: true }) } catch { continue }
+    for (const e of ents) {
+      if (!e.isDirectory()) continue
+      let has = false
+      try { has = readdirSync(join(DIRS.models, 'strata', sub, e.name)).some(f => /\.strata$/i.test(f)) } catch { has = false }
+      if (has) out.push({ id: e.name, state: 'present' })
     }
-    return rows
-  } catch { return [] }
+  }
+  return out
 }
 
 // ---------- Basalt 推理引擎（6.x：Blackwell 专用本地引擎，.basalt 单文件模型） ----------
@@ -175,6 +182,21 @@ export function basaltModelId() {
   if (!list.length) return null
   const want = String(readConfig().BASALT_MODEL ?? '').trim().toLowerCase()
   return list.find(m => m.id.toLowerCase() === want || m.fileName.toLowerCase() === want) ?? list[0]
+}
+
+/** 5.4.71：引擎注册表（单一真相源）——dsh-tasks 面板的切换候选与 switchEngine 白名单
+ *  都经 /api/status 的 engines 字段读它；将来加引擎只在这里加一条（startLlm 分支已存在），
+ *  dsh-tasks 不再需要跟着改。 */
+export function engineRegistry() {
+  const out = []
+  const lm = String(readConfig().LLM_MODEL ?? '').trim()
+  const llamaId = lm ? basename(lm).replace(/\.gguf$/i, '') : null
+  if (llamaId) out.push({ id: 'llamacpp', label: 'llama.cpp', model: llamaId })
+  const sm = strataModelId()
+  if (sm !== null && sm !== undefined) out.push({ id: 'strata', label: 'Strata', model: String(sm.id ?? sm) })
+  const bm = basaltModelId()
+  if (bm !== null && bm !== undefined) out.push({ id: 'basalt', label: 'Basalt', model: String(bm.id ?? bm) })
+  return out
 }
 /** Basalt 各模型族原生上下文上限（来自 Basalt 0.10.0 docs/models/index.md）。
  *  0 = 让模型包自己决定（GLM-5.3-Flash 这类「context 跟包走」的 / 不认识的模型）。 */
@@ -414,6 +436,14 @@ export function strataRunConfig(id) {
  *  @returns {{custom:true, modelPath:string, customLabel:string, family:string}
  *           |{custom:false, family:string, size:string} | null}  null = 连家族都拆不出来 */
 export function strataLaunchTarget(id) {
+  // 5.4.70：run config 不在（strata CLI registry 与磁盘目录脱节）但模型目录在盘上
+  //   （models\strata\models\<id> 含 *.strata）→ 按自定义走 --model-path 就地跑，
+  //   launch 时自收养写 run config；否则官方形式会被 CLI 以 "not configured" 拒掉。
+  //   兜底必须放在 strataSplitId 之前：基线 id（qwen4-35b-a3b）split 返回 null（实测）。
+  const dir = join(DIRS.models, 'strata', 'models', id)
+  if (existsSync(dir) && readdirSync(dir).some(f => /\.strata$/i.test(f)) && !strataRunConfig(id)) {
+    return { custom: true, modelPath: dir, customLabel: id, family: '' }
+  }
   const split = strataSplitId(id)
   if (!split) return null
   const cfg = strataRunConfig(id)

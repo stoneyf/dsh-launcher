@@ -1,3 +1,15 @@
+## 5.4.72（2026-12-25）
+- **本机「打开 Harness」改回环直连**：dsh 配了 publicUrl 后 `logs\dsh.url` 记的是对外地址（公网域名 → Cloudflare → 隧道），本机点「打开」也要出公网绕一圈（带宽/延迟都吃隧道那份，本机传文件尤其明显）。`server\services.mjs` 新增 `localHarnessUrl()`——把 dsh.url 改写为 `http://127.0.0.1:<实际端口>`（端口以 state.dsh.port 为准、含随机回落；token 查询原样保留；已是回环地址则幂等返回），`/api/harness/url` 与 `/api/harness/open` 改用它，响应新增 `publicUrl` 字段保留原对外地址（发给手机用）。手机侧不受影响（二维码/公网地址照旧）。selftest 275/0（新增 ⑦b 组 3 条：回环幂等 / 公网改写 / 缺文件回落）。备份 `backups\launcher-5.4.72-20261225\`；launcher-dev 同步。
+
+## 5.4.71（2026-12-25）
+- **引擎注册表单一真相源**：core.mjs `engineRegistry()`（llamacpp/strata/basalt + 各自候选模型）经 `/api/status` 的 `engines` 字段暴露；dsh-tasks 面板切换候选、switchEngine 白名单、客户端文案全改读注册表（启动器不可达时回落本地口径），面板改为**按每个非当前引擎候选渲染切换按钮**——将来加引擎只改注册表一条，dsh-tasks 不再跟改；basalt 由此进入面板切换集（此前只有 llama/strata）。dsh-tasks 同步改 index.js/client.js（克隆已提交推送）。备份 `server\core.mjs.bak-5.4.71`。
+
+## 5.4.70（2026-12-25）
+- **strataLaunchTarget 磁盘兜底**（`server/core.mjs`）：run config 不在（strata CLI registry 与磁盘脱节）但 `models\strata\models\<id>` 含 *.strata 时按自定义走 `--model-path` 就地跑（launch 自收养写 run config）；兜底置于 strataSplitId 之前（基线 id split 返回 null，实测）。`strata launch --plan` 实测通过（Balanced 128K、25GB 盘上文件、无需下载）。备份 `server\core.mjs.bak-5.4.70`。
+
+## 5.4.69（2026-12-25）
+- **strataModelList 改磁盘扫描口径**（`server/core.mjs`）：与 basaltModelList 对齐——`models\strata\models\` 与 `custom\` 子目录内含 `*.strata` 即 present；不再走 strata CLI registry（registry 与目录脱节：4 个变体全报 missing_or_invalid、真实目录 qwen4-35b-a3b 不在 registry，解析正则只认旧词汇导致空清单、模型下拉 Strata 整组消失）。三引擎同等对待：磁盘有模型即列、引擎切换只改「未运行」标签。备份 `server\core.mjs.bak-5.4.69`。
+
 ## 5.4.68（2026-12-25）
 - **透传 `DSHW_ADMIN_HOSTS` 给 dsh 进程**（`server/services.mjs` startDsh env 块，取值 `launcher.env` 的 `DSHW_ADMIN_HOSTS`）：dsh-whale-widget v761 安全修复 S1 使写请求（POST/PUT/PATCH/DELETE）只认回环 + `DSHW_ADMIN_HOSTS` 列表（默认空），手机经隧道保存鲸鱼设置报 403。launcher.env 已配 `DSHW_ADMIN_HOSTS=dsh.shiyuanfa.org`。读请求不受影响（5.4.67 的 DSHW_TRUSTED_HOSTS 已覆盖）。备份 `server\services.mjs.bak-5.4.68`。
 
