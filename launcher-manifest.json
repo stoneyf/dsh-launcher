@@ -1,5 +1,5 @@
 {
-    "version":  "5.4.67",
-    "notes":  "DSHW_TRUSTED_HOSTS 透传（services.mjs startDsh env 块 + launcher.env 配置）：dsh-whale-widget 自带栅栏在 dsh 0.3 上只认回环+环境变量列表（connection 服务无 requestRejection），透传后远程页/隧道直连 /dsh-whale/* 由 403 恢复 200，鲸鱼娘挂件远程页复活；selftest 271/0。",
-    "url":  "https://github.com/stoneyf/dsh-launcher/releases/download/v5.4.67/launcher-v5.4.67.zip"
+    "version":  "5.4.68",
+    "notes":  "DSHW_ADMIN_HOSTS 透传（services.mjs startDsh env 块 + launcher.env 配置）：dsh-whale-widget v761 S1 写栅栏只认回环 + DSHW_ADMIN_HOSTS 列表（默认空），远程页（手机）保存鲸鱼设置报 403；透传后远程页写请求恢复。读侧不受影响（5.4.67 DSHW_TRUSTED_HOSTS 已覆盖）。selftest 271/0。",
+    "url":  "https://github.com/stoneyf/dsh-launcher/releases/download/v5.4.68/launcher-v5.4.68.zip"
 }

@@ -1,3 +1,6 @@
+## 5.4.68（2026-12-25）
+- **透传 `DSHW_ADMIN_HOSTS` 给 dsh 进程**（`server/services.mjs` startDsh env 块，取值 `launcher.env` 的 `DSHW_ADMIN_HOSTS`）：dsh-whale-widget v761 安全修复 S1 使写请求（POST/PUT/PATCH/DELETE）只认回环 + `DSHW_ADMIN_HOSTS` 列表（默认空），手机经隧道保存鲸鱼设置报 403。launcher.env 已配 `DSHW_ADMIN_HOSTS=dsh.shiyuanfa.org`。读请求不受影响（5.4.67 的 DSHW_TRUSTED_HOSTS 已覆盖）。备份 `server\services.mjs.bak-5.4.68`。
+
 ## 5.4.67（2026-12-25）
 - **透传 `DSHW_TRUSTED_HOSTS` 给 dsh 进程**（`server/services.mjs` startDsh env 块，取值 `launcher.env` 的 `DSHW_TRUSTED_HOSTS`）：dsh 0.3 的 connection 服务无 `requestRejection`，dsh-whale-widget 自带信任栅栏退化为「只认回环 + DSHW_TRUSTED_HOSTS 列表」，远程页（dsh.shiyuanfa.org）直连 `/dsh-whale/*` 全 403、鲸鱼娘挂件不出现。launcher.env 已配 `DSHW_TRUSTED_HOSTS=dsh.shiyuanfa.org`。备份 `server\services.mjs.bak-5.4.67`。
 

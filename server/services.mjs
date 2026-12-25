@@ -906,6 +906,9 @@ export async function startDsh({ openBrowser = true, allowPortFallback = true } 
     // 5.4.67：鲸鱼娘围栏所需——dsh 0.3 的 connection 服务无 requestRejection，dsh-whale-widget
     //   自带校验只认回环 + DSHW_TRUSTED_HOSTS 声明的 Host；不透传则远程页直连 /dsh-whale/* 全 403。
     DSHW_TRUSTED_HOSTS: cfg.DSHW_TRUSTED_HOSTS || '',
+    // 5.4.68：鲸鱼娘写栅栏（v761 S1：POST/PUT/PATCH/DELETE 只认回环 + DSHW_ADMIN_HOSTS 列表）——
+    //   不透传则远程页（手机）保存设置 403。
+    DSHW_ADMIN_HOSTS: cfg.DSHW_ADMIN_HOSTS || '',
     PATH: `${DIRS.runtimeNode};${process.env.PATH ?? ''}`,
   }
   // 记录启动前的日志偏移：token 只从本次启动写入的日志中解析；失败归因也只看这一段
