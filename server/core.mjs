@@ -1317,7 +1317,7 @@ export function readProfileEntry(id) {
   if (yaml === null || !existsSync(file)) return null
   let doc
   try {
-    doc = yaml.load(readFileSync(file, 'utf8'))
+    doc = yaml.load(readFileSync(file, 'utf8'), yamlLoadOptions())
   } catch {
     return null
   }
@@ -1637,7 +1637,7 @@ export function patchProfileEntries(entries) {
   }
   let doc
   try {
-    doc = yaml.load(readFileSync(file, 'utf8'))
+    doc = yaml.load(readFileSync(file, 'utf8'), yamlLoadOptions())
   } catch (error) {
     console.warn(`[launcher] profile patch 解析失败，跳过配置同步：${error.message}`)
     return { ok: false, reason: 'parse-failed' }
@@ -1652,9 +1652,9 @@ export function patchProfileEntries(entries) {
     doc = doc.filter(row => !(row && typeof row === 'object' && row.id === entry.id))
     doc.push({ id: entry.id, ...(entry.name ? { name: entry.name } : {}), config: entry.config })
   }
-  const text = yaml.dump(doc, { lineWidth: -1, noRefs: true, quotingType: '"' })
+  const text = yamlDump(doc)
   // 自校验：dump 出来的东西必须还能解析回等价结构，否则宁可不写。
-  const round = yaml.load(text)
+  const round = yaml.load(text, yamlLoadOptions())
   if (!Array.isArray(round) || round.length !== doc.length) {
     console.warn('[launcher] profile patch 自校验失败，未写入')
     return { ok: false, reason: 'verify-failed' }
