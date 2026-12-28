@@ -362,7 +362,13 @@ export async function startLlm() {
   // 单模型模式仍然要显式给 -c：不给就用模型原生上限，KV 直接吃满显存。
   if (!router) args.push('--ctx-size', String(ctx))
   // 4.4：KV 缓存量化。llama.cpp 要求 KV 量化必须配合 Flash Attention，这里自动补上 -fa on。
-  const kvq = String(cfg.LLM_KV_QUANT ?? '').trim()
+  // 5.4.72：llama 的 -ctk/-ctv 只认它自己的枚举（f32/f16/bf16/f8_e4m3/q8_0/q4_0/q4_1/iq4_nl/q5_0/q5_1）；
+  //   basalt 时代的 int8 喂进来会让 llama 秒退（2026-12-25 实测 llm.err.log 刷
+  //   「Unsupported cache type: int8」，切换 llama 段反复重启失败）。枚举外回落 q8_0 并留日志。
+  const LLAMA_KV_ENUM = ['f32', 'f16', 'bf16', 'f8_e4m3', 'q8_0', 'q4_0', 'q4_1', 'iq4_nl', 'q5_0', 'q5_1']
+  const kvqRaw = String(cfg.LLM_KV_QUANT ?? '').trim().toLowerCase()
+  const kvq = kvqRaw ? (LLAMA_KV_ENUM.includes(kvqRaw) ? kvqRaw : 'q8_0') : ''
+  if (kvqRaw && kvq !== kvqRaw) console.error('[llama] LLM_KV_QUANT=' + kvqRaw + ' 不在 llama 枚举内，回落 q8_0')
   if (kvq) args.push('-ctk', kvq, '-ctv', kvq, '-fa', 'on')
   // 4.4：MoE 专家层放内存（为将来的 MoE 模型预留）。
   // 5.1.5：'auto' 由 effectiveCpuMoe 折算成具体层数（显存超 95% 时自动卸专家层）。

@@ -1,5 +1,14 @@
+## 5.4.74（2026-12-29）
+- **修 `!!js` YAML 误报 + 配置同步失效**：dsh 的 cordis.patch.yml 用 `!!js` 表达式（`openBrowser: !!js ctx.webStartup.openBrowser`），启动器借的 js-yaml 没注册这个标签 → 维护页体检误判 fatal「profile patch YAML 语法错误」；同时 `patchProfileEntries` / `readProfileEntry` 自 12-26 起把这文件解析失败 → **配置同步整份跳过**（模型路由/默认模型/dsh-tasks 都不再写回 profile）。现在 `server/core.mjs`、`server/preflight.mjs` 按 dsh 自己的解析选项（core schema + `tag:yaml.org,2002:js` 标量）注册标签；写回时用哨兵占位把 `{__jsExpr}` 还原成 `!!js <原文>`（js-yaml 4.3 的 dump 不会自己带自定义标签——16:20 试写时把表达式写坏过一次，已从备份还原后改了写法）。实测 `patchProfileEntries` 写回后 `!!js` 仍在、回读解析正常、体检 `profile-patch ok=true`；selftest 275/0。
+## 5.4.73（2026-12-26）
+- **引擎切换三处修复**：① dsh-tasks `switchEngine` 的 LLM_ENGINE 映射——旧代码 `to === 'strata' ? 'strata' : ''`，llamacpp/basalt 都写空串走 llama 分支，**basalt 永远起不来** → basalt 显式 `'basalt'`（commit 9f1fe3f）；② 5.4.71 注册表改造的遗漏——switchEngine 里 `engineCandidates().find(...)` 没 await（async 返回 Promise 无 .find）→ 加 await（commit 10570d7）；③ **strata 0.1.90 缺 `is_strata_q4_exe` 定义**（qwen4_kind.py 仍在调 → NameError，strata launch 起不来）→ `strata-patches.mjs` 新增补丁 `is-strata-q4-exe-missing` 按旧版实现补回定义（启动时自动重打，幂等）。
+- 另注：strata qwen 引擎 0.1.94 需要模型旁 `tokenizer/` 目录（pinned 四件套 tokenizer.json 13.3MB / tokenizer_config.json / chat_template.jinja / generation_config.json），已补到 `models\strata\models\qwen4-35b-a3b\tokenizer\`（SHA256 与 Strata 期望一致）；0.1.90 的 saved-launch 名字冲突护栏把旧的 `balanced-1m.json`（属旧 custom 构建）挡了下来 → 已改名备份 `balanced-1m.json.bak-20261226`。
+
 ## 5.4.72（2026-12-25）
 - **本机「打开 Harness」改回环直连**：dsh 配了 publicUrl 后 `logs\dsh.url` 记的是对外地址（公网域名 → Cloudflare → 隧道），本机点「打开」也要出公网绕一圈（带宽/延迟都吃隧道那份，本机传文件尤其明显）。`server\services.mjs` 新增 `localHarnessUrl()`——把 dsh.url 改写为 `http://127.0.0.1:<实际端口>`（端口以 state.dsh.port 为准、含随机回落；token 查询原样保留；已是回环地址则幂等返回），`/api/harness/url` 与 `/api/harness/open` 改用它，响应新增 `publicUrl` 字段保留原对外地址（发给手机用）。手机侧不受影响（二维码/公网地址照旧）。selftest 275/0（新增 ⑦b 组 3 条：回环幂等 / 公网改写 / 缺文件回落）。备份 `backups\launcher-5.4.72-20261225\`；launcher-dev 同步。
+
+## 5.4.72（2026-12-25）
+- **引擎切换实机修复两处**：① llama 段 KV 量化枚举映射（`server/services.mjs`）——llama `-ctk/-ctv` 只认 f32/f16/bf16/f8_e4m3/q8_0/q4_0/q4_1/iq4_nl/q5_0/q5_1，basalt 时代的 int8 喂进去秒退（实测 llm.err.log 刷「Unsupported cache type: int8」），枚举外回落 q8_0 并留日志；② dsh-tasks switchEngine 停旧引擎后**等端口放开 + 10s 沉降**再启新引擎——实测切换窗口 basalt 回滚循环「RAM ran out loading（600~1000MiB free）」，旧引擎（strata 优雅停止）没释放完新引擎就加载，抢内存把用户请求也打死。备份 `server\services.mjs.bak-5.4.72`。
 
 ## 5.4.71（2026-12-25）
 - **引擎注册表单一真相源**：core.mjs `engineRegistry()`（llamacpp/strata/basalt + 各自候选模型）经 `/api/status` 的 `engines` 字段暴露；dsh-tasks 面板切换候选、switchEngine 白名单、客户端文案全改读注册表（启动器不可达时回落本地口径），面板改为**按每个非当前引擎候选渲染切换按钮**——将来加引擎只改注册表一条，dsh-tasks 不再跟改；basalt 由此进入面板切换集（此前只有 llama/strata）。dsh-tasks 同步改 index.js/client.js（克隆已提交推送）。备份 `server\core.mjs.bak-5.4.71`。

@@ -79,16 +79,40 @@ function loadYaml() {
   return null
 }
 
+/**
+ * 5.4.74：dsh 的 cordis.patch.yml 用「Include 的 YAML 方言」= core schema + `!!js` 自定义标签
+ * （`openBrowser: !!js ctx.webStartup.openBrowser`）。裸 js-yaml 的默认 schema 不认这个标签，
+ * 于是体检一直误报 fatal「YAML 语法错误（dsh 会直接启动失败）」——dsh 其实带着它起得好好的。
+ * 这里按 dsh-app-boot 自己的解析选项注册该标签；表达式解成 `{ __jsExpr: "<原文>" }`。
+ * 取不到（老 js-yaml / 构造失败）就退回默认 schema，行为与改动前一致。
+ */
+let _dshSchema = undefined
+function dshYamlSchema(yaml) {
+  if (_dshSchema !== undefined) return _dshSchema
+  _dshSchema = null
+  try {
+    if (!yaml || typeof yaml.Type !== 'function' || !yaml.CORE_SCHEMA) return null
+    const jsType = new yaml.Type('tag:yaml.org,2002:js', {
+      kind: 'scalar',
+      construct: (value) => ({ __jsExpr: String(value) }),
+    })
+    _dshSchema = yaml.CORE_SCHEMA.extend([jsType])
+  } catch { _dshSchema = null }
+  return _dshSchema
+}
+
 /** 解析 YAML 文本：{ available, ok, error, value }。 */
 export function parseYaml(text) {
   const yaml = loadYaml()
   if (!yaml) return minimalYamlCheck(text)
+  const schema = dshYamlSchema(yaml)
   try {
-    return { available: true, ok: true, error: null, value: yaml.load(text) }
+    return { available: true, ok: true, error: null, value: schema ? yaml.load(text, { schema }) : yaml.load(text) }
   } catch (error) {
     return { available: true, ok: false, error: String(error.message ?? error), value: null }
   }
 }
+
 
 /**
  * 兜底：harness 没装好、拿不到 js-yaml 时用的极简检查。

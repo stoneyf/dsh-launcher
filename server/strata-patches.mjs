@@ -169,6 +169,19 @@ const PATCHES = [
     test: (s) => fixOnStrataBrackets(s) === null,
     apply: (s) => fixOnStrataBrackets(s),
   },
+  // 2026-12-26：0.1.90 重构漏了 is_strata_q4_exe 的定义（qwen4_kind.py 仍在调 → NameError:
+  //   name 'is_strata_q4_exe' is not defined → strata launch 起不来）。按旧版 app\control 的实现补回。
+  {
+    id: 'is-strata-q4-exe-missing',
+    file: join('serve', 'qwen4_kind.py'),
+    test: (s) => /def is_strata_q4_exe\b/.test(s) || !s.includes('is_strata_q4_exe'),
+    apply: (s) => {
+      const anchor = 'REFERENCE = "component:strata-q4-lite"\n'
+      if (!s.includes(anchor)) return null
+      const def = '\n\ndef is_strata_q4_exe(exe) -> bool:\n    """The program is the standalone `strata-q4-lite` (the .strata builds\' engine), not the Strata engine program that runs the GGUF build."""\n    return str(exe or "").replace("\\\\", "/").rsplit("/", 1)[-1].lower().startswith("strata-q4-lite")\n'
+      return s.replace(anchor, anchor + def)
+    },
+  },
 ]
 
 /** 把 0.1.80 的两处括号错误修好；已修好（或锚点变了）返回 null。 */

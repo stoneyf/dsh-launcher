@@ -12,7 +12,7 @@ import { spawnSync } from 'node:child_process'
 import { createRequire } from 'node:module'
 import net from 'node:net'
 
-export const LAUNCHER_VERSION = '5.4.72'
+export const LAUNCHER_VERSION = '5.4.74'
 
 const serverDir = dirname(fileURLToPath(import.meta.url))
 /** 根目录：默认取 server 上一级；DSH_LAUNCHER_ROOT 可覆盖（与传给 dsh 进程的同名变量一致，便于测试与外部发现）。 */
@@ -473,6 +473,61 @@ const yaml = (() => {
   }
   return null
 })()
+
+/**
+ * 5.4.74：dsh 的 cordis.patch.yml 用的是「Include 的 YAML 方言」——core schema 再加一个
+ * `!!js` 自定义标签（`!!js ctx.webStartup.openBrowser` 这种表达式）。裸 js-yaml 的默认
+ * schema 不认这个标签，于是启动器一直报「unknown tag !<tag:yaml.org,2002:js>」：
+ *   - 体检把它判成 fatal「YAML 语法错误（dsh 会直接启动失败）」——**误报**，dsh 带着它起得好好的；
+ *   - `patchProfileEntries`/`readProfileEntry` 解析失败 → **配置同步被整份跳过**（2026-12-26 起），
+ *     模型路由、默认模型、dsh-tasks 的 roots 都不再写回 profile。
+ * 这里按 dsh 自己的解析选项（dsh-app-boot：core schema + tag:yaml.org,2002:js 标量）注册标签，
+ * 解析结果里 `!!js` 表达式变成 `{ __jsExpr: "<原文>" }`。
+ * 写回注意：js-yaml 4.3 的 dump 不会把自定义标签写回去（represent 不生效），会退化成普通
+ * 映射 `{__jsExpr: ...}`，把 dsh 的表达式写坏（16:20 实测过一次，已从备份还原）。所以这里
+ * dump 前先把表达式节点换成唯一字符串占位，dump 完再把占位符换回 `!!js <原文>`。
+ */
+const JS_TAG = 'tag:yaml.org,2002:js'
+const yamlSchema = (() => {
+  if (!yaml || typeof yaml.Type !== 'function' || !yaml.CORE_SCHEMA) return null
+  try {
+    const jsType = new yaml.Type(JS_TAG, {
+      kind: 'scalar',
+      construct: (value) => ({ __jsExpr: String(value) }),
+    })
+    return yaml.CORE_SCHEMA.extend([jsType])
+  } catch { return null }
+})()
+
+/** 带 dsh 方言的解析选项；schema 取不到时退回裸 js-yaml 默认行为。 */
+function yamlLoadOptions() { return yamlSchema ? { schema: yamlSchema } : {} }
+/** 解析出来的 !!js 表达式节点：{ __jsExpr: "<原文>" }（只认这个形状，避免误伤普通对象）。 */
+function isJsExprNode(v) {
+  return !!v && typeof v === 'object' && !Array.isArray(v) && typeof v.__jsExpr === 'string' && Object.keys(v).length === 1
+}
+/** 按 dsh 方言写回：表达式节点用哨兵占位 → dump → 还原成 `!!js <原文>`。 */
+function yamlDump(doc) {
+  if (!yaml) return ''
+  const exprs = []
+  const swap = (v) => {
+    if (Array.isArray(v)) return v.map(swap)
+    if (v && typeof v === 'object') {
+      if (isJsExprNode(v)) { exprs.push(v.__jsExpr); return `__DSH_JS_EXPR_${exprs.length - 1}__` }
+      const out = {}
+      for (const k of Object.keys(v)) out[k] = swap(v[k])
+      return out
+    }
+    return v
+  }
+  const swapped = swap(doc)
+  let text = yaml.dump(swapped, { lineWidth: -1, noRefs: true, quotingType: '"' })
+  for (let i = 0; i < exprs.length; i++) {
+    const token = `__DSH_JS_EXPR_${i}__`
+    const repl = '!!js ' + exprs[i]
+    text = text.split('"' + token + '"').join(repl).split("'" + token + "'").join(repl).split(token).join(repl)
+  }
+  return text
+}
 
 export const CONFIG_DEFAULTS = {
   LAUNCHER_PORT: '7610',
