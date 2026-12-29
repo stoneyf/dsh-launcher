@@ -1,5 +1,10 @@
+## 5.4.75（2026-12-29）
+- **保底引导（boot-fallback）**：启动器 server 起不来时的最后一道保险——`server\boot-fallback.mjs` 不依赖 server 任何模块，自动①装齐 profile 依赖（pnpm 非 TTY 需 `CI=true`，否则 abort）②用备用端口拉起 dsh。dsh 活着，agent 就能接着修启动器。`main.mjs` 的全部模块改为**动态 import**：原来顶层静态 import 只要一个模块语法错，整个进程直接死，连 catch 的机会都没有（实测改坏 core.mjs 后保底引导根本触发不了）。
+- 实机验证（D:\dsh-launcher-test 独立安装，不碰生产）：① 改坏 core.mjs → 保底引导触发、dsh 10s 拉起（HTTP 401）；② 再删掉一个插件的 node_modules → 先装依赖（退出码 0、装回 0.37.1）再拉 dsh。
+
 ## 5.4.74（2026-12-29）
 - **修 `!!js` YAML 误报 + 配置同步失效**：dsh 的 cordis.patch.yml 用 `!!js` 表达式（`openBrowser: !!js ctx.webStartup.openBrowser`），启动器借的 js-yaml 没注册这个标签 → 维护页体检误判 fatal「profile patch YAML 语法错误」；同时 `patchProfileEntries` / `readProfileEntry` 自 12-26 起把这文件解析失败 → **配置同步整份跳过**（模型路由/默认模型/dsh-tasks 都不再写回 profile）。现在 `server/core.mjs`、`server/preflight.mjs` 按 dsh 自己的解析选项（core schema + `tag:yaml.org,2002:js` 标量）注册标签；写回时用哨兵占位把 `{__jsExpr}` 还原成 `!!js <原文>`（js-yaml 4.3 的 dump 不会自己带自定义标签——16:20 试写时把表达式写坏过一次，已从备份还原后改了写法）。实测 `patchProfileEntries` 写回后 `!!js` 仍在、回读解析正常、体检 `profile-patch ok=true`；selftest 275/0。
+
 ## 5.4.73（2026-12-26）
 - **引擎切换三处修复**：① dsh-tasks `switchEngine` 的 LLM_ENGINE 映射——旧代码 `to === 'strata' ? 'strata' : ''`，llamacpp/basalt 都写空串走 llama 分支，**basalt 永远起不来** → basalt 显式 `'basalt'`（commit 9f1fe3f）；② 5.4.71 注册表改造的遗漏——switchEngine 里 `engineCandidates().find(...)` 没 await（async 返回 Promise 无 .find）→ 加 await（commit 10570d7）；③ **strata 0.1.90 缺 `is_strata_q4_exe` 定义**（qwen4_kind.py 仍在调 → NameError，strata launch 起不来）→ `strata-patches.mjs` 新增补丁 `is-strata-q4-exe-missing` 按旧版实现补回定义（启动时自动重打，幂等）。
 - 另注：strata qwen 引擎 0.1.94 需要模型旁 `tokenizer/` 目录（pinned 四件套 tokenizer.json 13.3MB / tokenizer_config.json / chat_template.jinja / generation_config.json），已补到 `models\strata\models\qwen4-35b-a3b\tokenizer\`（SHA256 与 Strata 期望一致）；0.1.90 的 saved-launch 名字冲突护栏把旧的 `balanced-1m.json`（属旧 custom 构建）挡了下来 → 已改名备份 `balanced-1m.json.bak-20261226`。

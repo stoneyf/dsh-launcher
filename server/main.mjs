@@ -19,28 +19,26 @@ import {
 import { extname, join, basename, resolve, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { spawn, execFileSync } from 'node:child_process'
-import {
-  DIRS, ROOT, readConfig, writeConfig, ensureDirs, logPath, modelPath, syncSettings, tcpPortBusy,
-  waitPortFree, sleep, LAUNCHER_VERSION, resolveCtx, resolveMaxTokens, probeModel, setAutoStart, isAutoStart,
-  estimateVram, ctxForModel,
-  bumpAutoMoeOverride, autoMoeLayers, moePerLayerMiB,
-  isRouterMode,
-  llmEngine, strataInstalled, strataModelList, actualLlmParams, ensureBskDaemon,
-  basaltInstalled, basaltModelList, basaltModelId, basaltCtxFor, BASALT_DIR, engineRegistry,
-} from './core.mjs'
-import * as services from './services.mjs'
-import * as gpu from './gpu.mjs'
-import * as chat from './chat.mjs'
-import * as downloads from './downloads.mjs'
-import * as versions from './versions.mjs'
-import * as bench from './bench.mjs'
-import * as launcherUpdate from './launcher-update.mjs'
-import * as sessions from './sessions.mjs'
-import { enablePlugins, runChecks } from './preflight.mjs'
-import * as resmon from './resmon.mjs'
-import { safeCleanup } from './cleanup.mjs'
+// 5.4.75：全部模块改成**动态 import**。原来顶层静态 import 只要有一个模块语法错，
+//   整个 main.mjs 就起不来——连「catch 住再走保底引导」的机会都没有（实测：改坏
+//   core.mjs 后 main.mjs 直接 SyntaxError 退出，保底引导根本没被触发）。
+//   动态 import 把「加载」变成运行时可捕获的失败，保底引导才真正接得住。
+let DIRS, ROOT, readConfig, writeConfig, ensureDirs, logPath, modelPath, syncSettings, tcpPortBusy
+let waitPortFree, sleep, LAUNCHER_VERSION, resolveCtx, resolveMaxTokens, probeModel, setAutoStart, isAutoStart
+let estimateVram, ctxForModel, bumpAutoMoeOverride, autoMoeLayers, moePerLayerMiB, isRouterMode
+let llmEngine, strataInstalled, strataModelList, actualLlmParams, ensureBskDaemon
+let basaltInstalled, basaltModelList, basaltModelId, basaltCtxFor, BASALT_DIR, engineRegistry
+let services, gpu, chat, downloads, versions, bench, launcherUpdate, sessions, resmon
+let enablePlugins, runChecks, safeCleanup
 
-const TOKEN_FILE = join(DIRS.logs, 'launcher.token')
+// 5.4.75：DIRS 现在是动态加载后才赋值的，顶层不能再直接用。
+//   TOKEN_FILE 改成惰性求值（模块加载失败时它也读不到，但保底引导不依赖它）。
+let TOKEN_FILE_CACHE = null
+function tokenFile() {
+  if (TOKEN_FILE_CACHE) return TOKEN_FILE_CACHE
+  try { TOKEN_FILE_CACHE = join(DIRS.logs, 'launcher.token') } catch { TOKEN_FILE_CACHE = join(process.cwd(), 'logs', 'launcher.token') }
+  return TOKEN_FILE_CACHE
+}
 const token = crypto.randomBytes(24).toString('hex')
 
 // GUI 宿主（Electron）的 stdout 可能已断管：吞掉 EPIPE，避免 console.log 抛异常。
@@ -347,7 +345,7 @@ route('POST', /^\/api\/services\/(llm|dsh)\/restart$/, async (req, res, m) => {
         || (typeof body.resumeText === 'string' && body.resumeText.trim() !== '')
         || (typeof body.sessionId === 'string' && body.sessionId.trim() !== ''))
     if (wantsResume) intent = buildResumeIntent(body)
-    if (intent) writeFileSync(RESUME_STATE_FILE, JSON.stringify(intent, null, 2), 'utf8')
+    if (intent) writeFileSync(RESUME_STATE_FILE(), JSON.stringify(intent, null, 2), 'utf8')
   } catch (error) { console.warn('[launcher] 写入重启续跑意图失败:', error.message) }
   sendJson(res, 202, { started: true, service: svc, resume: intent?.sessionId ?? null })
   void (svc === 'dsh' ? services.restartDsh() : services.restartLlm())
@@ -681,9 +679,10 @@ route('POST', /^\/api\/launcher\/switch$/, async (req, res) => {
 // 重启生效（electron relaunch）：退出前把运行中的服务状态落盘，
 // 新实例启动时自动恢复 —— dsh 靠浏览器 cookie（data\.credentials.yaml）
 // 还原 agent 会话，正在对话的窗口刷新后继续。
-const SERVICE_STATE_FILE = join(DIRS.data, 'launcher-services.json')
+// 5.4.75：DIRS 动态加载后才赋值，顶层常量改成惰性求值函数。
+const SERVICE_STATE_FILE = () => join(DIRS.data, 'launcher-services.json')
 // 重启续跑意图：重启请求里指定（或默认取最近更新的）会话，新实例恢复 dsh 后自动发「继续」
-const RESUME_STATE_FILE = join(DIRS.data, 'launcher-resume.json')
+const RESUME_STATE_FILE = () => join(DIRS.data, 'launcher-resume.json')
 // 5.4.66 中断兜底：意图 TTL。agent 预写的意图若超过 30 分钟才被消费（重启没发生／信使死在路上），
 // 视为过期丢弃——避免很久之后一次无关的 GUI 重启突然发出一条陈旧「继续」。
 const INTENT_TTL_MS = 30 * 60 * 1000
@@ -710,7 +709,7 @@ route('POST', /^\/api\/launcher\/restart$/, async (req, res) => {
         || (typeof body.resumeText === 'string' && body.resumeText.trim() !== '')
         || (typeof body.sessionId === 'string' && body.sessionId.trim() !== ''))
     if (wantsResume) intent = buildResumeIntent(body)
-    if (intent) writeFileSync(RESUME_STATE_FILE, JSON.stringify(intent, null, 2), 'utf8')
+    if (intent) writeFileSync(RESUME_STATE_FILE(), JSON.stringify(intent, null, 2), 'utf8')
   } catch (error) { console.warn('[launcher] 写入重启续跑意图失败:', error.message) }
   const r = launcherUpdate.requestRelaunch()
   sendJson(res, r?.ok === false ? 500 : 200, { ...(r ?? { ok: true }), resume: intent?.sessionId ?? null })
@@ -762,7 +761,7 @@ route('GET', /^\/api\/launcher\/comfy\/watch$/, async (req, res) => {
 // 隐藏或后台状态，用户看不到。open-dir-helper.ps1 负责：找到（或等 start 创建）
 // 显示目标文件夹的窗口 → 显示 + SetForegroundWindow，并清理同文件夹的重复隐藏窗口。
 const OPEN_DIR_HELPER = join(dirname(fileURLToPath(import.meta.url)), 'open-dir-helper.ps1')
-const OPEN_DIR_HELPER_LOG = join(DIRS.logs, 'open-dir-helper.log')
+const OPEN_DIR_HELPER_LOG = () => join(DIRS.logs, 'open-dir-helper.log')
 
 route('POST', /^\/api\/open-dir$/, async (req, res) => {
   try {
@@ -774,11 +773,11 @@ route('POST', /^\/api\/open-dir$/, async (req, res) => {
       const ps = process.env.SystemRoot ? join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe') : 'powershell.exe'
       // 注意：不能用 detached —— DETACHED_PROCESS + 无 stdio 启动的 powershell.exe
       // 在本机（Win11 24H2）会静默退出（exit 0、脚本根本不执行），助手脚本就永远不会跑。
-      const child = spawn(ps, ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', OPEN_DIR_HELPER, dir, OPEN_DIR_HELPER_LOG], {
+      const child = spawn(ps, ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', OPEN_DIR_HELPER, dir, OPEN_DIR_HELPER_LOG()], {
         stdio: 'ignore', windowsHide: true,
       })
       child.on('error', e => {
-        try { appendFileSync(OPEN_DIR_HELPER_LOG, `${new Date().toISOString()} spawn failed: ${e.message}\n`) } catch { /* 忽略 */ }
+        try { appendFileSync(OPEN_DIR_HELPER_LOG(), `${new Date().toISOString()} spawn failed: ${e.message}\n`) } catch { /* 忽略 */ }
       })
       child.unref()
     } else {
@@ -821,7 +820,7 @@ export async function shutdown(reason = 'shutdown') {
   // 删除令牌文件：停服务需要数秒，期间本后端仍在应答；若旧令牌文件留着，
   // 「重启生效」的新实例会误附着到这个正在退出的旧后端（旧实例一死界面即失联）。
   // 删掉后附着探测必不命中，新实例照常起自己的后端。
-  try { unlinkSync(TOKEN_FILE) } catch { /* 忽略 */ }
+  try { unlinkSync(tokenFile()) } catch { /* 忽略 */ }
   // 退出前落盘运行中的服务（任何退出原因：关窗、重启、api-quit），
   // 新实例启动时自动恢复 —— 用户退出前手动停掉的服务状态为 false，不会误拉起。
   try {
@@ -834,7 +833,7 @@ export async function shutdown(reason = 'shutdown') {
       llm: (await services.llmStatus()).running === true,
     }
     if (svc.dsh || svc.llm) {
-      writeFileSync(SERVICE_STATE_FILE, JSON.stringify(svc, null, 2), 'utf8')
+      writeFileSync(SERVICE_STATE_FILE(), JSON.stringify(svc, null, 2), 'utf8')
       console.log(`[launcher] 已保存服务状态（下次启动自动恢复）: dsh=${svc.dsh} llm=${svc.llm}`)
     }
   } catch (error) { console.warn('[launcher] 保存服务状态失败:', error.message) }
@@ -851,10 +850,10 @@ async function consumeServiceState() {
   let svc = null
   let hadFile = false
   try {
-    if (existsSync(SERVICE_STATE_FILE)) {
+    if (existsSync(SERVICE_STATE_FILE())) {
       hadFile = true
-      svc = JSON.parse(readFileSync(SERVICE_STATE_FILE, 'utf8'))
-      unlinkSync(SERVICE_STATE_FILE)
+      svc = JSON.parse(readFileSync(SERVICE_STATE_FILE(), 'utf8'))
+      unlinkSync(SERVICE_STATE_FILE())
     }
   } catch { svc = null }
   if (!svc) return hadFile
@@ -883,14 +882,14 @@ async function consumeServiceState() {
 // 二者都会跑到这里；无锁时各拉一份 llama-server，同一模型被加载两次 → 显存/内存争抢 →
 // 「切本地模型卡住」（见 2026-09-20 事故：两个 llama-server 同时加载 27B 模型）。
 // 锁用排他创建（wx）+ 过期时间实现，进程崩溃留下的陈锁会自动被后续实例接管。
-const AUTOSTART_LOCK = join(DIRS.logs, 'autostart-services.lock')
+const AUTOSTART_LOCK = () => join(DIRS.logs, 'autostart-services.lock')
 const AUTOSTART_LOCK_TTL = 5 * 60 * 1000
 
 function acquireAutoStartLock() {
   try {
     mkdirSync(DIRS.logs, { recursive: true })
     try {
-      const raw = readFileSync(AUTOSTART_LOCK, 'utf8')
+      const raw = readFileSync(AUTOSTART_LOCK(), 'utf8')
       const { at, pid } = JSON.parse(raw)
       if (Date.now() - Number(at) < AUTOSTART_LOCK_TTL) {
         console.log(`[launcher] 开机自启：已有实例（pid ${pid}）在处理带服务，本实例跳过`)
@@ -898,7 +897,7 @@ function acquireAutoStartLock() {
       }
       console.log(`[launcher] 开机自启：接管过期锁（原 pid ${pid}）`)
     } catch { /* 锁不存在或损坏 → 继续尝试创建 */ }
-    writeFileSync(AUTOSTART_LOCK, JSON.stringify({ at: Date.now(), pid: process.pid }), { flag: 'w' })
+    writeFileSync(AUTOSTART_LOCK(), JSON.stringify({ at: Date.now(), pid: process.pid }), { flag: 'w' })
     return true
   } catch (error) {
     // 锁不可写时不阻塞主流程（宁可重复一次，也不要完全不启动服务）
@@ -908,7 +907,7 @@ function acquireAutoStartLock() {
 }
 
 function releaseAutoStartLock() {
-  try { unlinkSync(AUTOSTART_LOCK) } catch { /* 已被清掉 */ }
+  try { unlinkSync(AUTOSTART_LOCK()) } catch { /* 已被清掉 */ }
 }
 
 async function ensureAutoStartServices() {
@@ -1003,9 +1002,9 @@ async function sendSessionMessage(sessionId, text) {
 async function consumeResumeIntent(restarted = false) {
   let intent = null
   try {
-    if (existsSync(RESUME_STATE_FILE)) {
-      intent = JSON.parse(readFileSync(RESUME_STATE_FILE, 'utf8'))
-      unlinkSync(RESUME_STATE_FILE)
+    if (existsSync(RESUME_STATE_FILE())) {
+      intent = JSON.parse(readFileSync(RESUME_STATE_FILE(), 'utf8'))
+      unlinkSync(RESUME_STATE_FILE())
     }
   } catch { return }
   if (!intent?.sessionId && restarted) {
@@ -1022,10 +1021,48 @@ async function consumeResumeIntent(restarted = false) {
   await sendSessionMessage(intent.sessionId, text)
 }
 
+/** 5.4.75：模块是动态加载的，startServer 被外部（electron / selftest）直接调用时
+ *  可能还没加载完。这里按需补加载一次，保证两种调用方式都能用。 */
+async function ensureModulesLoaded() {
+  if (DIRS && services && readConfig) return
+  const core = await import('./core.mjs')
+  DIRS = core.DIRS; ROOT = core.ROOT; readConfig = core.readConfig; writeConfig = core.writeConfig
+  ensureDirs = core.ensureDirs; logPath = core.logPath; modelPath = core.modelPath; syncSettings = core.syncSettings
+  tcpPortBusy = core.tcpPortBusy; waitPortFree = core.waitPortFree; sleep = core.sleep
+  LAUNCHER_VERSION = core.LAUNCHER_VERSION; resolveCtx = core.resolveCtx; resolveMaxTokens = core.resolveMaxTokens
+  probeModel = core.probeModel; setAutoStart = core.setAutoStart; isAutoStart = core.isAutoStart
+  estimateVram = core.estimateVram; ctxForModel = core.ctxForModel
+  bumpAutoMoeOverride = core.bumpAutoMoeOverride; autoMoeLayers = core.autoMoeLayers; moePerLayerMiB = core.moePerLayerMiB
+  isRouterMode = core.isRouterMode
+  llmEngine = core.llmEngine; strataInstalled = core.strataInstalled; strataModelList = core.strataModelList
+  actualLlmParams = core.actualLlmParams; ensureBskDaemon = core.ensureBskDaemon
+  basaltInstalled = core.basaltInstalled; basaltModelList = core.basaltModelList; basaltModelId = core.basaltModelId
+  basaltCtxFor = core.basaltCtxFor; BASALT_DIR = core.BASALT_DIR; engineRegistry = core.engineRegistry
+  services = await import('./services.mjs')
+  gpu = await import('./gpu.mjs')
+  chat = await import('./chat.mjs')
+  downloads = await import('./downloads.mjs')
+  versions = await import('./versions.mjs')
+  bench = await import('./bench.mjs')
+  launcherUpdate = await import('./launcher-update.mjs')
+  sessions = await import('./sessions.mjs')
+  const pre = await import('./preflight.mjs')
+  enablePlugins = pre.enablePlugins; runChecks = pre.runChecks
+  resmon = await import('./resmon.mjs')
+  safeCleanup = (await import('./cleanup.mjs')).safeCleanup
+}
+
 export function startServer({ port = 0, onRelaunch = null } = {}) {
+  return (async () => {
+    await ensureModulesLoaded()
+    return startServerInner({ port, onRelaunch })
+  })()
+}
+
+async function startServerInner({ port = 0, onRelaunch = null } = {}) {
   ensureDirs()
   if (onRelaunch) launcherUpdate.setRelaunch(onRelaunch)
-  writeFileSync(TOKEN_FILE, token, 'ascii')
+  writeFileSync(tokenFile(), token, 'ascii')
   // 4.2：令牌文件的自愈。
   // shutdown() 会删掉 logs\launcher.token（防止新实例附着到正在退出的旧后端），
   // 但若本实例其实没退（例如那次 shutdown 是别的路径触发的），令牌文件就永久缺失，
@@ -1034,7 +1071,7 @@ export function startServer({ port = 0, onRelaunch = null } = {}) {
   if (!globalThis.__dshTokenGuard) {
     globalThis.__dshTokenGuard = setInterval(() => {
       try {
-        if (!existsSync(TOKEN_FILE)) writeFileSync(TOKEN_FILE, token, 'ascii')
+        if (!existsSync(tokenFile())) writeFileSync(tokenFile(), token, 'ascii')
       } catch { /* 忽略：写不进去也不该影响服务 */ }
     }, 30000)
     globalThis.__dshTokenGuard.unref?.()
@@ -1150,30 +1187,88 @@ function openBrowser(url) {
 
 const isEntry = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)
 if (isEntry) {
-  ensureDirs()
   const args = process.argv.slice(2)
   const browser = args.includes('--browser')
   const portArg = args.find(a => a.startsWith('--port='))
-  const port = portArg ? Number(portArg.slice('--port='.length)) : Number(readConfig().LAUNCHER_PORT) || 7610
+  // 5.4.75：先动态加载全部模块。任何一个模块坏掉都会在这里被捕获，
+  //   然后走保底引导——而不是让顶层静态 import 直接把整个进程打死。
+  let port
+  try {
+    const core = await import('./core.mjs')
+    DIRS = core.DIRS; ROOT = core.ROOT; readConfig = core.readConfig; writeConfig = core.writeConfig
+    ensureDirs = core.ensureDirs; logPath = core.logPath; modelPath = core.modelPath; syncSettings = core.syncSettings
+    tcpPortBusy = core.tcpPortBusy; waitPortFree = core.waitPortFree; sleep = core.sleep
+    LAUNCHER_VERSION = core.LAUNCHER_VERSION; resolveCtx = core.resolveCtx; resolveMaxTokens = core.resolveMaxTokens
+    probeModel = core.probeModel; setAutoStart = core.setAutoStart; isAutoStart = core.isAutoStart
+    estimateVram = core.estimateVram; ctxForModel = core.ctxForModel
+    bumpAutoMoeOverride = core.bumpAutoMoeOverride; autoMoeLayers = core.autoMoeLayers; moePerLayerMiB = core.moePerLayerMiB
+    isRouterMode = core.isRouterMode
+    llmEngine = core.llmEngine; strataInstalled = core.strataInstalled; strataModelList = core.strataModelList
+    actualLlmParams = core.actualLlmParams; ensureBskDaemon = core.ensureBskDaemon
+    basaltInstalled = core.basaltInstalled; basaltModelList = core.basaltModelList; basaltModelId = core.basaltModelId
+    basaltCtxFor = core.basaltCtxFor; BASALT_DIR = core.BASALT_DIR; engineRegistry = core.engineRegistry
+    services = await import('./services.mjs')
+    gpu = await import('./gpu.mjs')
+    chat = await import('./chat.mjs')
+    downloads = await import('./downloads.mjs')
+    versions = await import('./versions.mjs')
+    bench = await import('./bench.mjs')
+    launcherUpdate = await import('./launcher-update.mjs')
+    sessions = await import('./sessions.mjs')
+    const pre = await import('./preflight.mjs')
+    enablePlugins = pre.enablePlugins; runChecks = pre.runChecks
+    resmon = await import('./resmon.mjs')
+    safeCleanup = (await import('./cleanup.mjs')).safeCleanup
+    port = portArg ? Number(portArg.slice('--port='.length)) : Number(readConfig().LAUNCHER_PORT) || 7610
+  } catch (error) {
+    console.error('[launcher] 模块加载失败（某个模块坏了）:', error?.stack ?? error)
+    try {
+      const { bootFallback } = await import('./boot-fallback.mjs')
+      const r = await bootFallback({})
+      console.error(`[launcher] 已走保底引导：${r.ok ? 'dsh 已拉起 ' + (r.url ?? '') : '失败 ' + (r.stage ?? '')}`)
+    } catch (e) {
+      console.error(`[launcher] 保底引导也失败：${e?.message ?? e}`)
+    }
+    process.exit(1)
+  }
+  ensureDirs()
+  // 5.4.75 保底引导：server 起不来（任何一步抛异常）时，用 boot-fallback 把 dsh 拉起来——
+  //   dsh 活着，agent 就能接着修启动器；这是「保证对话不死」的最后一道保险。
+  //   只在独立运行模式生效；electron 模式下 server 由 main.mjs import，失败路径在那边处理。
+  const runFallback = async (why) => {
+    try {
+      const { bootFallback } = await import('./boot-fallback.mjs')
+      const r = await bootFallback({})
+      console.error(`[launcher] server 启动失败（${why}），已走保底引导：${r.ok ? 'dsh 已拉起 ' + (r.url ?? '') : '失败 ' + (r.stage ?? '')}`)
+    } catch (e) {
+      console.error(`[launcher] server 启动失败（${why}），保底引导也失败：${e?.message ?? e}`)
+    }
+  }
   // 独立 Node 模式的「重启生效」：停止服务退出，在 exit 事件里拉起新实例
   // （此时端口已释放，避免新实例 EADDRINUSE 落到随机端口）。
-  const started = await startServer({
-    port,
-    onRelaunch: () => {
-      process.once('exit', () => {
-        const proc = spawn(process.execPath, [fileURLToPath(import.meta.url), ...(browser ? ['--browser'] : [])], {
-          detached: true, stdio: 'ignore', windowsHide: true,
-        }).unref()
-        console.log(`[launcher] 已拉起新实例（pid ${proc.pid}），当前进程退出`)
-      })
-      console.log('[launcher] 重启生效：正在停止服务并退出……')
-      void shutdown('relaunch')
-    },
-  })
-  const url = `http://127.0.0.1:${started.port}/?token=${started.token}`
-  console.log(`[launcher] 启动器已启动: ${url}`)
-  console.log('[launcher] 关闭窗口或 Ctrl+C 即退出，退出时自动停止全部服务')
-  if (browser) openBrowser(url)
-  process.on('SIGINT', () => void shutdown('sigint'))
-  process.on('SIGTERM', () => void shutdown('sigterm'))
+  try {
+    const started = await startServer({
+      port,
+      onRelaunch: () => {
+        process.once('exit', () => {
+          const proc = spawn(process.execPath, [fileURLToPath(import.meta.url), ...(browser ? ['--browser'] : [])], {
+            detached: true, stdio: 'ignore', windowsHide: true,
+          }).unref()
+          console.log(`[launcher] 已拉起新实例（pid ${proc.pid}），当前进程退出`)
+        })
+        console.log('[launcher] 重启生效：正在停止服务并退出……')
+        void shutdown('relaunch')
+      },
+    })
+    const url = `http://127.0.0.1:${started.port}/?token=${started.token}`
+    console.log(`[launcher] 启动器已启动: ${url}`)
+    console.log('[launcher] 关闭窗口或 Ctrl+C 即退出，退出时自动停止全部服务')
+    if (browser) openBrowser(url)
+    process.on('SIGINT', () => void shutdown('sigint'))
+    process.on('SIGTERM', () => void shutdown('sigterm'))
+  } catch (error) {
+    console.error('[launcher] server 启动失败:', error?.stack ?? error)
+    await runFallback('startServer 抛异常')
+    process.exit(1)
+  }
 }
