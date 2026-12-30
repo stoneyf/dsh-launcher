@@ -16,7 +16,7 @@ using System.Windows.Forms;
 
 static class DshLauncher
 {
-    const string NodeVersion = "v24.22.2";
+    const string NodeVersion = "v26.15.1";
 
     [STAThread]
     static int Main(string[] args)
