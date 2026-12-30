@@ -1,3 +1,5 @@
+## 5.4.76（2026-12-30）
+- **Node 引导版本对齐**：`launcher.cs` 的 `NodeVersion` 由 v24.22.2 提升到 v26.15.1，对齐 dsh 0.4.0-rc.1 声明的 `^24.22.3 || >=26.13.1`（消除新机器引导时的 EBADENGINE 警告），同时满足 dsh-live-token-stats 等插件的 node≥26.3.1 要求。`dsh-launcher.exe` 同步重编译。下载源不变（npmmirror 国内镜像优先、nodejs.org 兜底）。
 ## 5.4.75（2026-12-29）
 - **保底引导（boot-fallback）**：启动器 server 起不来时的最后一道保险——`server\boot-fallback.mjs` 不依赖 server 任何模块，自动①装齐 profile 依赖（pnpm 非 TTY 需 `CI=true`，否则 abort）②用备用端口拉起 dsh。dsh 活着，agent 就能接着修启动器。`main.mjs` 的全部模块改为**动态 import**：原来顶层静态 import 只要一个模块语法错，整个进程直接死，连 catch 的机会都没有（实测改坏 core.mjs 后保底引导根本触发不了）。
 - 实机验证（D:\dsh-launcher-test 独立安装，不碰生产）：① 改坏 core.mjs → 保底引导触发、dsh 10s 拉起（HTTP 401）；② 再删掉一个插件的 node_modules → 先装依赖（退出码 0、装回 0.37.1）再拉 dsh。

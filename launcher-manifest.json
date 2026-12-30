@@ -1,5 +1,5 @@
 {
-    "version":  "5.4.75",
-    "notes":  "5.4.75：保底引导 boot-fallback（启动器 server 起不来时自动装依赖、重装 dsh 本体、用备用端口拉起 dsh）；main.mjs 全部模块改动态 import；startServer 按需补加载模块；dsh 本体坏了可自愈（npm 重装 harness，旧版留底）。实机验证：独立安装副本上启动器+dsh 同时改坏，保底链 63 秒内拉起 dsh。",
-    "url":  "https://github.com/stoneyf/dsh-launcher/releases/download/v5.4.75/launcher-v5.4.75.zip"
+  "version": "5.4.76",
+  "notes": "5.4.75：保底引导 boot-fallback（启动器 server 起不来时自动装依赖、重装 dsh 本体、用备用端口拉起 dsh）；main.mjs 全部模块改动态 import；startServer 按需补加载模块；dsh 本体坏了可自愈（npm 重装 harness，旧版留底）。实机验证：独立安装副本上启动器+dsh 同时改坏，保底链 63 秒内拉起 dsh。",
+  "url": "https://github.com/stoneyf/dsh-launcher/releases/download/v5.4.75/launcher-v5.4.75.zip"
 }
