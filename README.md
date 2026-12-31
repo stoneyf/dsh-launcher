@@ -1,3 +1,9 @@
+## 5.4.78（2026-12-31）
+- **Harness 本地模型推理等级**：`syncSettings()` 生成的 Basalt provider 现在声明推理等级 `off → none`、`low`、`high`、`max`，并默认 `reasoning: low`（Basalt 自身默认是 high）。这样 Chat 的模型选择器会出现推理等级菜单，可直接切到 Low 或 Off（发 `reasoning_effort=none`）；会话选定的等级由 Harness 保存。此前 local-basalt 是未声明等级的模型，没有菜单，只能吃 Basalt 模板默认 high。实测 Basalt：`low` 返回 20 个 reasoning tokens，`none` 为 0。同时新增 `BASALT_REASONING_EFFORT` 透传到 basalt-config 的逐模型 `reasoning-effort`（空/auto = 不写；DSH 显式选择优先，dsh-tasks 等不传参数的客户端用这里的引擎默认）。selftest 增加声明与透传断言。
+
+## 5.4.77（2026-12-31）
+- **Basalt 专家内存/显存预算透传**：`basaltConfig()` 新增两个可选环境键——`BASALT_RESIDENT_BUDGET_GIB` → 逐模型 `resident-budget-gib`（内存里最多放多少 GiB 专家）；`BASALT_RAM_RESERVE_MIB` → 逐模型 `ram-reserve-mib`（留给系统的 RAM，引擎默认 2048）。空 = 用引擎默认。用于 32GB 内存下按实际余量多放专家进内存、减少 SSD 专家。selftest 增加透传断言。
+
 ## 5.4.76（2026-12-30）
 - **Node 引导版本对齐**：`launcher.cs` 的 `NodeVersion` 由 v24.22.2 提升到 v26.15.1，对齐 dsh 0.4.0-rc.1 声明的 `^24.22.3 || >=26.13.1`（消除新机器引导时的 EBADENGINE 警告），同时满足 dsh-live-token-stats 等插件的 node≥26.3.1 要求。`dsh-launcher.exe` 同步重编译。下载源不变（npmmirror 国内镜像优先、nodejs.org 兜底）。
 ## 5.4.75（2026-12-29）

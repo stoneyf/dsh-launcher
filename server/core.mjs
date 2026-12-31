@@ -12,7 +12,7 @@ import { spawnSync } from 'node:child_process'
 import { createRequire } from 'node:module'
 import net from 'node:net'
 
-export const LAUNCHER_VERSION = '5.4.76'
+export const LAUNCHER_VERSION = '5.4.78'
 
 const serverDir = dirname(fileURLToPath(import.meta.url))
 /** 根目录：默认取 server 上一级；DSH_LAUNCHER_ROOT 可覆盖（与传给 dsh 进程的同名变量一致，便于测试与外部发现）。 */
@@ -260,6 +260,17 @@ export function basaltConfig(cfg = readConfig()) {
   // 32GB 机器上可用内存被压到只剩几个 GB（host VMM cap 告警、长提示解码掉速）。
   const pleIo = String(cfg.BASALT_PLE_IO ?? '').trim().toLowerCase()
     if (pleIo === 'direct' || pleIo === 'ram') entry['ple-io'] = pleIo
+  // 5.4.77：专家内存预算透传（Basalt 引擎参数）。
+  // BASALT_RESIDENT_BUDGET_GIB = 内存里最多放多少 GiB 专家（留空/auto = 引擎自定）；
+  // BASALT_RAM_RESERVE_MIB = 留给系统的 RAM（引擎默认 2048）；调低可多放专家，但系统余量变紧。
+  const residentBudget = String(cfg.BASALT_RESIDENT_BUDGET_GIB ?? '').trim()
+  if (residentBudget) entry['resident-budget-gib'] = /^\d+(\.\d+)?$/.test(residentBudget) ? Number(residentBudget) : residentBudget
+  const ramReserve = String(cfg.BASALT_RAM_RESERVE_MIB ?? '').trim()
+  if (/^\d+$/.test(ramReserve)) entry['ram-reserve-mib'] = Number(ramReserve)
+  // 5.4.78：Basalt 引擎默认推理强度（none/low/medium/high/xhigh/max；留空/auto = 不写，用模型模板默认）。
+  // DSH 会话里在模型选择器选的档位会以请求参数优先覆盖这里；dsh-tasks 等不传该参数的客户端吃这里的默认。
+  const reasoningEffort = String(cfg.BASALT_REASONING_EFFORT ?? '').trim().toLowerCase()
+  if (reasoningEffort && reasoningEffort !== 'auto') entry['reasoning-effort'] = reasoningEffort
     return entry
   })
   return {
@@ -582,6 +593,11 @@ export const CONFIG_DEFAULTS = {
   // 2026-12-21：自建 NVFP4+Q8PLE 混合包的 PLE 是 Q8_0（20.3GiB），引擎默认把它整个映射进内存，
   // 32GB 机器上可用内存被压到只剩几个 GB（host VMM cap 告警、长提示解码掉速）。设 direct 让表回到 SSD。
   BASALT_PLE_IO: 'direct',
+  // 5.4.77：Basalt 专家内存预算（透传到 basalt-config.json）。空 = 引擎自定。
+  BASALT_RESIDENT_BUDGET_GIB: '',
+  BASALT_RAM_RESERVE_MIB: '',
+  // 5.4.78：Basalt 默认推理强度（none/low/medium/high/xhigh/max）。空/auto = 不写，由模型/模板决定。
+  BASALT_REASONING_EFFORT: '',
   // 追加给 llama-server 的额外命令行参数（空格分隔）。默认留空 = 保持"思考"开启。
   // 历史：2026-09-24 这里曾是 '--reasoning off'，为修「DSH 端 llm-deepseek 按
   // thinking: disabled 构造请求、与回传的 reasoning_content 对不上（报
@@ -1469,6 +1485,9 @@ export function syncSettings() {
         contextWindow: mctx,
         maxTokens: localMaxTokens(mctx),
         ...(modlensAutoRead() || basaltVisionMode(m.id) ? { input: ['text', 'image'] } : {}),
+        // 5.4.78：Basalt 的 DeepSeek 等模型支持 none/low/high/max（/v1/models 的 reasoning.supported_efforts）。
+        // Harness 推理等级菜单由这份声明生成：off 发送 reasoning_effort=none，low/high/max 原样发送。
+        reasoningEfforts: { off: 'none', low: 'low', high: 'high', max: 'max' },
         ...(bmCur && m.id === bmCur.id ? {} : { name: `${m.id}（未加载，会热切换）` }),
       }
     })
@@ -1477,6 +1496,8 @@ export function syncSettings() {
       api: 'openai-completions',
       baseURL: `http://${cfg.LLM_HOST}:${llmPort}/v1`,
       apiKeyEnv: 'LLM_API_KEY',
+      // 5.4.78：未显式选择推理等级时默认 low（Basalt 自身默认是 high）。会话里在模型选择器中可改。
+      reasoning: 'low',
       models: basaltModels,
     }
   }
