@@ -216,6 +216,9 @@ export async function remoteVersions(component, { refresh = false } = {}) {
       const hit = pickLlamaAsset(release.assets)
       if (hit) data.push({ version: release.tag_name, asset: hit.asset, size: hit.size, url: hit.url })
     }
+    // 【5.4.79】GitHub releases 按发布时间排序，最新构建可能因资产命名不匹配被跳过而落在后面；
+    // remote[0] 会被当成「最新版本」导致维护页误标。这里按构建号重排，取最大在前。
+    data.sort((a, b) => (buildNum(b.version) || 0) - (buildNum(a.version) || 0))
   } else if (component === 'node') {
     // nodejs.org 在国内经常超时（index.json 1MB 左右），失败就换 npmmirror 的 node 镜像
     const sources = ['https://nodejs.org/dist/index.json', 'https://npmmirror.com/mirrors/node/index.json']
@@ -225,8 +228,9 @@ export async function remoteVersions(component, { refresh = false } = {}) {
       try { index = await jsonFetch(url, 45000); break } catch (error) { lastError = error }
     }
     if (!index) throw lastError ?? new Error('取不到 Node 版本索引')
+    // 【5.4.79】原来只收 v24.x，当前 v26.15.1 被误标「有新版本 24.24.0」。改为收全部并排序。
     data = index.map(e => e.version)
-      .filter(v => /^v24\./.test(v))
+      .filter(v => /^v\d+\./.test(v))
       .sort((a, b) => compareVersions(b.replace(/^v/, ''), a.replace(/^v/, '')))
       .slice(0, 40)
       .map(version => ({ version }))

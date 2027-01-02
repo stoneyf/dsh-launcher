@@ -1,3 +1,6 @@
+## 5.4.79（2027-01-02）
+- **维护页「有新版本」误标修复**：① `remoteVersions('llama')` 原来按 GitHub releases 发布时间取前 30，`remote[0]` 被当成「最新版本」——最新构建若资产命名不匹配被 `pickLlamaAsset` 跳过就会落到旧版，导致当前 b13895 被标「有新版本 b13792」；现在按构建号重排。② `remoteVersions('node')` 原来只收 `v24.x`，当前 v26.15.1 永远被标「有新版本 24.24.0」；现在收全部并排序。③ GUI 的 `hasNew` 从「latest !== current」改用后端 `updateAvailable`（构建号/semver 严格比较），与更新按钮口径一致。
+
 ## 5.4.78（2026-12-31）
 - **Harness 本地模型推理等级**：`syncSettings()` 生成的 Basalt provider 现在声明推理等级 `off → none`、`low`、`high`、`max`，并默认 `reasoning: low`（Basalt 自身默认是 high）。这样 Chat 的模型选择器会出现推理等级菜单，可直接切到 Low 或 Off（发 `reasoning_effort=none`）；会话选定的等级由 Harness 保存。此前 local-basalt 是未声明等级的模型，没有菜单，只能吃 Basalt 模板默认 high。实测 Basalt：`low` 返回 20 个 reasoning tokens，`none` 为 0。同时新增 `BASALT_REASONING_EFFORT` 透传到 basalt-config 的逐模型 `reasoning-effort`（空/auto = 不写；DSH 显式选择优先，dsh-tasks 等不传参数的客户端用这里的引擎默认）。selftest 增加声明与透传断言。
 

@@ -1420,10 +1420,12 @@ function renderVersionCard(selector, comps, v) {
     const cv = componentVersions[c.key]
     const notes = cv?.notes ?? null
     const verOptions = cv?.options ?? []
-    const current = info.current
-    const latest = cv?.latest ?? null
-    const hasNew = !!latest && latest !== current
-    const row = document.createElement('div')
+  const current = info.current
+  const latest = cv?.latest ?? null
+  // 【5.4.79】原来用「latest !== current」判新：latest 是切换下拉的 remote[0]（未必是当前装的最新），
+  // 导致 b13895 被标「有新版本 b13792」。改用 status.versions 里的 updateAvailable（后端按构建号/semver 比较）。
+  const hasNew = info.updateAvailable === true && !!latest
+  const row = document.createElement('div')
     row.className = 'version-row'
     const verSelect = verOptions.length
       ? `<select class="version-select" data-vkey="${c.key}" title="选中哪个就装哪个；本地没有的会从网络下载">${verOptions.map(o => `<option value="${esc(o.version)}" ${o.version === current ? 'selected' : ''}>${esc(o.version)}${o.version === current ? '（当前）' : o.remote ? '（下载安装）' : o.local ? '（本地备份）' : ''}</option>`).join('')}</select>`
