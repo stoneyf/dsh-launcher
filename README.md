@@ -1,3 +1,5 @@
+## 5.4.80（2027-01-02）
+- **Basalt 逐模型推理档位**：`syncSettings()` 生成的 Basalt provider 不再给所有模型共用一份 `off/low/high/max` 菜单——Qwen4 系引擎只认 `xhigh`（写 max 是空发、真正的顶档 xhigh 反而不在菜单里），DeepSeek 等仍认 `max`。新增 `basaltReasoningMenu()` 按模型族生成：Qwen4 → off/low/high/**xhigh**，其余 → off/low/high/max。selftest 断言同步改为逐模型检查（278→279 项）。
 ## 5.4.79（2027-01-02）
 - **维护页「有新版本」误标修复**：① `remoteVersions('llama')` 原来按 GitHub releases 发布时间取前 30，`remote[0]` 被当成「最新版本」——最新构建若资产命名不匹配被 `pickLlamaAsset` 跳过就会落到旧版，导致当前 b13895 被标「有新版本 b13792」；现在按构建号重排。② `remoteVersions('node')` 原来只收 `v24.x`，当前 v26.15.1 永远被标「有新版本 24.24.0」；现在收全部并排序。③ GUI 的 `hasNew` 从「latest !== current」改用后端 `updateAvailable`（构建号/semver 严格比较），与更新按钮口径一致。
 

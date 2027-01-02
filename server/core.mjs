@@ -12,7 +12,7 @@ import { spawnSync } from 'node:child_process'
 import { createRequire } from 'node:module'
 import net from 'node:net'
 
-export const LAUNCHER_VERSION = '5.4.79'
+export const LAUNCHER_VERSION = '5.4.80'
 
 const serverDir = dirname(fileURLToPath(import.meta.url))
 /** 根目录：默认取 server 上一级；DSH_LAUNCHER_ROOT 可覆盖（与传给 dsh 进程的同名变量一致，便于测试与外部发现）。 */
@@ -239,6 +239,16 @@ export function basaltVisionMode(name) {
   if (/ernie|glm/.test(s)) return ''
   if (v === 'cpu' || v === 'gpu') return v
   return 'dynamic'
+}
+/** 5.4.80：Basalt 各模型族的推理档位菜单（/v1/models 的 reasoning.supported_efforts 实拉）。
+ *  Qwen4 系 = xhigh/high/low/none（引擎不认 max，菜单写 max 是空发）；其余（DeepSeek 等）= max/high/low/none。
+ *  Harness 菜单由这份声明生成：off 发 reasoning_effort=none，其余原样发送。 */
+export function basaltReasoningMenu(name) {
+  const s = String(name ?? '').toLowerCase()
+  const qwen4 = /qwen4|qwen-4|qwen4exp/.test(s)
+  return qwen4
+    ? { off: 'none', low: 'low', high: 'high', xhigh: 'xhigh' }
+    : { off: 'none', low: 'low', high: 'high', max: 'max' }
 }
 /** 生成 Basalt 的 basalt_config.json（version 2，可多模型按需热切换）。
  *  当前模型排第一（Basalt 启动时加载第一个条目）；所有已装 .basalt 都列进去，dsh 下拉选谁就按需加载谁。 */
@@ -1485,9 +1495,9 @@ export function syncSettings() {
         contextWindow: mctx,
         maxTokens: localMaxTokens(mctx),
         ...(modlensAutoRead() || basaltVisionMode(m.id) ? { input: ['text', 'image'] } : {}),
-        // 5.4.78：Basalt 的 DeepSeek 等模型支持 none/low/high/max（/v1/models 的 reasoning.supported_efforts）。
-        // Harness 推理等级菜单由这份声明生成：off 发送 reasoning_effort=none，low/high/max 原样发送。
-        reasoningEfforts: { off: 'none', low: 'low', high: 'high', max: 'max' },
+        // 5.4.80：逐模型声明推理档位（/v1/models 的 reasoning.supported_efforts）。
+        // Qwen4 系只认 xhigh（写 max 是空发）；DeepSeek 等认 max。off 发送 reasoning_effort=none，其余原样发送。
+        reasoningEfforts: basaltReasoningMenu(m.id),
         ...(bmCur && m.id === bmCur.id ? {} : { name: `${m.id}（未加载，会热切换）` }),
       }
     })

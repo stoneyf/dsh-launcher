@@ -1030,9 +1030,9 @@ ok(/memAvailableMiB < 2048/.test(benchSrc), '可用内存 < 2GB 立即停（内�
     'basaltConfig：version 2，当前模型排第一，max-context 按模型族上限 1M')
   ok(bc.server?.port === 3998 && bc.server?.host === '127.0.0.1', 'basaltConfig：server 端口/地址跟 launcher.env 一致')
   const coreSrcB = readFileSync(join(here, '..', 'server', 'core.mjs'), 'utf8')
-  ok(coreSrcB.includes("reasoningEfforts: { off: 'none', low: 'low', high: 'high', max: 'max' }")
+  ok(coreSrcB.includes("reasoningEfforts: basaltReasoningMenu(m.id)")
     && /localBasalt = \{[\s\S]*?reasoning: 'low'/.test(coreSrcB),
-    'Harness local-basalt 声明推理等级（off→none / low / high / max），默认 low')
+    'Harness local-basalt 逐模型声明推理档位（basaltReasoningMenu），默认 low')
   await api('PUT', '/api/config', { BASALT_RESIDENT_BUDGET_GIB: '15', BASALT_RAM_RESERVE_MIB: '1024' })
   const bcBudget = coreB.basaltConfig()
   ok(bcBudget.models?.[0]?.['resident-budget-gib'] === 15 && bcBudget.models?.[0]?.['ram-reserve-mib'] === 1024,
