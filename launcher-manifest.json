@@ -1,5 +1,5 @@
 {
     "version":  "5.4.78",
-    "notes":  "5.4.78：Harness 本地模型推理等级（Basalt 声明 off→none / low / high / max，默认 reasoning: low；新增 BASALT_REASONING_EFFORT 透传；实测 low=20 reasoning tokens、none=0）；包含 5.4.77 的 Basalt resident-budget-gib / ram-reserve-mib 透传。selftest 279/0。",
+    "notes":  "",
     "url":  "https://github.com/stoneyf/dsh-launcher/releases/download/v5.4.78/launcher-v5.4.78.zip"
 }
